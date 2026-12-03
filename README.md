@@ -24,6 +24,11 @@ with a homebrew launcher.
 your custom icons and details to the SD card; the sysmodule is what reads them
 and shows them on the Switch.
 
+> [!NOTE]
+> Currently, [sys-tweak](https://github.com/p-sam/switch-sys-tweak) doesn't support newer Atmosphère versions, and [sys-ticon](https://github.com/masagrator/sys-ticon) is archived, so for convenience I've included a build of sys-ticon in release [v1.1.0](https://github.com/ImmortalEye3115/NX-Title-Editor/releases/tag/v1.1.0) for anyone who needs an icon sysmodule on FW 23.5.0. It's an unmodified build from MasaGratoR's own repo ([build run](https://github.com/masagrator/sys-ticon/actions/runs/43219650940), source at commit [045c2a5](https://github.com/masagrator/sys-ticon/tree/045c2a5f4500f6bcf2499122a6ee76a1a9ebe887)). All credit for sys-ticon goes to MasaGratoR, and it's licensed under the GPL-2.0.
+>
+> To install it, download [sys-ticon-FW23.5.0.zip](https://github.com/ImmortalEye3115/NX-Title-Editor/releases/download/v1.1.0/sys-ticon-FW23.5.0.zip), extract it, and copy the `atmosphere` folder to the root of your SD card.
+
 ## Screenshots
 
 <table>
