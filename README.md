@@ -1,10 +1,11 @@
 # NX Title Editor
+<img width="1280" height="320" alt="v1 1 0 Banner" src="https://github.com/user-attachments/assets/c1ceacfd-0ba0-4f97-84fd-3e8ebbd2350f" />
 
 A homebrew app (`.nro`) that runs a small web server on your Switch, so you can
 change the icons, names, publishers and version numbers of your installed games
 and apps from a phone or PC browser.
 
-Launch it from the Homebrew Menu, then scan the QR code on screen or type the
+Launch it from your homebrew launcher, then scan the QR code on screen or type the
 address into a browser. Changes only appear on the console after a reboot,
 which you can do from the app by pressing **`-`** twice, or from the web UI with
 **`Reboot Switch`**. Press **`Y`** for the app's Settings on the Switch, and
@@ -14,6 +15,9 @@ By [ImmortalEye](https://github.com/ImmortalEye3115).
 
 ## Requirements
 
+**A Switch running [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)**
+with a homebrew launcher.
+
 **An icon sysmodule must be running on the Switch**, such as
 [sys-ticon](https://github.com/masagrator/sys-ticon) or
 [sys-tweak](https://github.com/p-sam/switch-sys-tweak). This app only saves
@@ -22,47 +26,134 @@ and shows them on the Switch.
 
 ## Screenshots
 
-| Game list | Editor | Details Editor |
-|:---:|:---:|:---:|
-| <img src="https://github.com/user-attachments/assets/4147a7b4-84ba-42a8-8cc0-bbf30bce93cd" alt="Game list" width="250"> | <img src="https://github.com/user-attachments/assets/b976ef70-c4b8-44c5-b95e-9abec1b51d4a" alt="Editor" width="250"> | <img src="https://github.com/user-attachments/assets/d2802495-5892-4ff4-aa63-1180d047cfb8" alt="Details Editor" width="250"> |
+<table>
+  <tr>
+    <th width="25%">Game List</th>
+    <th width="25%">Editor</th>
+    <th width="25%">Details Editor</th>
+    <th width="25%">Backup</th>
+  </tr>
+  <tr>
+    <td width="25%" align="center"><img width="100%" alt="Game List" src="https://github.com/user-attachments/assets/e768eb0b-b645-4fe2-874b-7fd99782c227" /></td>
+    <td width="25%" align="center"><img width="100%" alt="Editor" src="https://github.com/user-attachments/assets/27662b15-6f33-42d4-a08d-f6ef6c8c2494" /></td>
+    <td width="25%" align="center"><img width="100%" alt="Details Editor" src="https://github.com/user-attachments/assets/e8c3d3e6-7f4f-4683-8f1a-0af2cd92f568" /></td>
+    <td width="25%" align="center"><img width="100%" alt="Backup" src="https://github.com/user-attachments/assets/3d39d96b-55ff-4a8c-8cfb-f01501888b89" /></td>
+  </tr>
+  <tr>
+    <td align="center">View your installed Titles</td>
+    <td align="center">Upload icons from SteamGridDB, your own device or a URL</td>
+    <td align="center">Change the name, publisher, and version of a Title</td>
+    <td align="center">Create backups that can be restored or downloaded</td>
+  </tr>
+</table>
+
 
 | On the Switch |
 |:---:|
-| <img src="https://github.com/user-attachments/assets/f27a71da-4c86-4ad3-b41e-b95fd77f2116" alt="Switch screen" width="760"> |
+| <img width="1280" height="720" alt="Switch" src="https://github.com/user-attachments/assets/6e5e96fc-9bd7-4a26-8614-eb785e872b81" /> |
 
 ## How to use
 
-- Download the latest `.nro` from [Releases](../../releases), copy it to `/switch/` on your SD card and launch it from the Homebrew Menu.
-- Your phone or PC must be on the **same network** as the Switch.
-- To search [SteamGridDB](https://www.steamgriddb.com/) for art, get a free API
-  key from your SteamGridDB account's preferences and paste it into
-  **`Settings`** in the web UI. Uploading your own image or using a link works
-  without a key.
-- **Auto-fill Icons** (web Settings, under SteamGridDB) grabs the first
-  SteamGridDB result for every Title in your Icon Dimensions. You review the
-  matches before anything is saved; Titles it couldn't fill show up under the
-  red **`!`** filter, with the reason in each Title's editor. It shows its
-  progress and the time remaining, can be stopped at any point, keeps your
-  phone's screen on while it runs, and remembers the games it matched so
-  running it again is quicker.
-- **Backups** save every custom icon, name, publisher and version to
-  `/config/nx-title-editor/backups/`. Make, restore, download (as a zip) or delete
-  them from the web UI (the **`Backups`** button next to Settings), or on the
-  Switch from **`Y`** Settings. A downloaded zip can be restored on any Switch
-  with **`Restore from File`**, and is saved to that Switch's backups too (unless
-  it's already there). Handy before a firmware update: back up, reset, update,
-  then restore.
-- **Rescan** (the web UI's rescan button, or **`Y`** Settings on the Switch) runs
-  on its own screen on the Switch: **`B`** cancels and keeps your current list,
-  **`+`** exits, and the web UI keeps working meanwhile.
-- **Reset All Titles** (in either Settings) removes everything this app wrote,
-  for every Title. Other mods in the same folders are left alone.
-- On the Switch, every confirmation (reboot, restore, delete, reset) is pressed
-  with **`-`**, never **`A`**, so a stray press can't change anything.
-- All settings and the API key are saved in `/config/nx-title-editor/`.
-- Everything the app does is logged to `/config/nx-title-editor/log.txt`. If
-  something goes wrong, the full error is in there (the previous run is kept as
-  `log_old.txt`).
+### Getting started
+
+1. Download the latest `.nro` from [Releases](../../releases) and copy it to `/switch/` on your SD card.
+2. Launch **NX Title Editor** from your homebrew launcher (the Homebrew Menu, Sphaira, etc.).
+3. On your phone or PC, scan the QR code or type the address shown on the Switch.
+   Your phone or PC must be on the **same network** as the Switch.
+4. Make your changes in the web UI, press **`Save`**, then **`Reboot Switch`** to see them.
+   (Changes only show after a reboot. The counter next to Save shows how many are waiting.)
+
+> [!NOTE]
+> NX Title Editor is designed to be used mainly via a browser with the **web UI**,
+> where all features are available. However, a few features can also be used directly on the
+> Switch via **`Y`** Settings.
+
+### Changing icons
+
+Tap a game to open its editor. Each game has two icons:
+
+| Icon | Where it shows |
+|---|---|
+| **Home Screen** | The big icon on the Home menu |
+| **All Software** | The smaller icon in the All Software list |
+
+Pick new art in the **Icon Picker** in one of three ways:
+
+- **SteamGridDB**: search for the game and tap a result (needs a free API key, see below).
+- **Upload**: an image from your phone or PC.
+- **Link**: the address of an image online.
+
+The art is fitted to your **Icon Dimensions** (Settings) and only the finished icon is sent
+to the Switch when **`Save`** is pressed.
+
+### Changing a game's name, publisher and version
+
+In the editor, tap the **`✎`** icon next to the game's name to open **Edit Details**. Changes are saved
+when you press **`Done`** and are pushed to the Switch when **`Save`** is pressed; **`Reset to Defaults`** puts the originals back.
+
+### SteamGridDB and Auto-fill
+
+1. Get a free API key from your [SteamGridDB](https://www.steamgriddb.com/) account's preferences.
+2. Paste it into **`Settings`** → **SteamGridDB** in the web UI and save.
+3. Optional: **`Auto-fill Icons`** (same section) fills every game at once with the first SteamGridDB result:
+   - Choose which icons to fill and whether to include games that are already customised.
+   - Review the matches and untick any you don't want before anything is saved.
+   - Games it couldn't fill appear under the red **`!`** filter on the game list, with the reason in each game's editor.
+   - It shows progress and the time remaining, can be stopped at any point, and remembers its matches so running it again is quicker.
+
+> **Tip:** games with similar names can be matched to the wrong game, so check the matches before saving.
+
+### Backups
+
+Backups save all 3 of the customisation files in each game's TitleID folder, so you
+can restore them later or move them to another Switch. More on what those 3 files are [below](#how-it-works).
+
+**Make a backup**
+- Web UI: **`Backups`** (next to Settings) → **`Back Up Now`**
+- Switch: **`Y`** Settings → **Back up now**
+
+Each backup is a folder in `/config/nx-title-editor/backups/`, named by date and time.
+
+**Restore a backup**
+- Web UI: **`Backups`** → the **`⟲`** button next to each backup. You can see every game in it and choose:
+  - **Restore all**: every game in the backup (tick **Include uninstalled** for games not on this Switch).
+  - **Without customisations**: only games that are not currently customised.
+  - Or untick games to leave them as they are.
+- Switch: **`Y`** Settings → **Restore a backup** → pick one → press **`-`** to confirm. This restores every customisation in the backup;
+  only the web UI can leave out specific titles.
+
+Restoring puts each game back exactly as it was in the backup.
+
+**Download and restore from a file**
+- Web UI: **`Backups`** → the **`⤓`** button saves a backup as a `.zip` on your phone or PC.
+- **`Restore from File`** restores a `.zip` on any Switch. It's also saved to that Switch's
+  backups (unless it's already there).
+
+**Delete backups**
+- Web UI: the **`🗑`** button on a backup, or **`Delete All Backups`**.
+- Switch: **`Y`** Settings → **Delete backups** → **`A`** deletes one, **`Y`** deletes all.
+
+### Rescan
+
+The game list is cached so the app starts quickly. To pick up newly installed games, press
+the rescan button in the web UI, or **`Y`** Settings → **Rescan** on the Switch. It runs on its
+own screen on the Switch, and the web UI keeps working meanwhile. **`B`** on the Switch, or the
+**`✕`** button in the web UI, cancels it and keeps your current list.
+
+### Reset All Titles
+
+**`Settings`** → **Reset All Titles** (web UI or Switch) removes every title customisation on the Switch.
+Other mods in the same folders are left alone. It asks twice before doing anything, so it's worth making a backup first.
+
+### Where things are saved
+
+| File | What it holds |
+|---|---|
+| `/config/nx-title-editor/settings.txt` | Your settings for the app |
+| `/config/nx-title-editor/sgdb_key.txt` | Your SteamGridDB API key |
+| `/config/nx-title-editor/backups/` | Your backups |
+| `/config/nx-title-editor/log.txt` | Everything the app did this run, including full error messages (the previous run is kept as `log_old.txt`) |
+| `/atmosphere/contents/<TitleID>/` | The icons and details themselves (`icon.jpg`, `icon174.jpg`, `config.ini`) |
 
 ## How it works
 
@@ -71,7 +162,7 @@ edit a game's details, the browser converts everything into the exact formats
 the icon sysmodules expect, then sends the finished files to the Switch, which
 saves them in the folder for that game.
 
-Each game or app has its own folder named after its Title ID, e.g.
+Each game or app has its own folder named after its TitleID, e.g.
 `/atmosphere/contents/0100E46006708000/`. The sysmodules look for three files
 there:
 
@@ -175,12 +266,12 @@ nxlink -a <switch-ip> nx-title-editor.nro
 | `source/storage.cpp/.hpp` | SD card files: settings and icon writes |
 | `source/backups.cpp/.hpp` | Backups: create, list, delete, restore; Reset All Titles |
 | `source/json.cpp/.hpp` | Small JSON reader for `backup.json` |
-| `source/details.cpp/.hpp` | Custom name/publisher/version in sys-ticon's `config.ini` |
+| `source/details.cpp/.hpp` | Custom name/publisher/version in `config.ini` |
 | `source/screen.cpp/.hpp` | The Switch screen: status, QR code, activity log, menus, confirmations and `log.txt` |
 | `source/qrcodegen.c/.h` | QR code encoder by Project Nayuki (MIT) |
 | `licenses/` | Licences for the QR encoder and Tabler Icons (MIT) |
 | `romfs/web/` | The web page, bundled into the `.nro` |
-| `icon.jpg` | The app's icon in the Homebrew Menu |
+| `icon.jpg` | The app's icon in your homebrew launcher |
 | `Makefile` | Standard devkitPro application Makefile. `APP_VERSION` here is the one place the version is set (Homebrew Menu, Sphaira, the Switch screen and the About popup all use it) |
 
 ### API
@@ -189,6 +280,7 @@ nxlink -a <switch-ip> nx-title-editor.nro
 |---|---|
 | `GET /api/titles` | Installed games as JSON (with `custom_name`, `custom_publisher`, `custom_version` from `config.ini`), plus `changes` (games changed since the app started). `?refresh=1` starts a full rescan and returns `{"rescanning":true}` |
 | `GET /api/rescan` | Rescan progress: `active`, `done`, `total` |
+| `DELETE /api/rescan` | Cancels a running rescan and keeps the current list |
 | `GET /api/icon/<TitleID>` | The game's built-in icon (JPEG) |
 | `GET /api/custom-icon/<TitleID>` | The custom `icon.jpg` on the SD card (`?size=174` for `icon174.jpg`) |
 | `POST /api/custom-icon/<TitleID>?size=256\|174` | Body is a JPEG; writes `icon.jpg` / `icon174.jpg`. Returns `changes` |
