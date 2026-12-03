@@ -30,17 +30,33 @@ size_t writeCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 
 }  // namespace
 
+// One curl handle for the whole session. curl keeps the connection (and its TLS
+// session) open between requests to the same host, so Auto-fill's hundreds of
+// SteamGridDB requests skip the slow connect + TLS handshake after the first one.
+static CURL* g_curl = nullptr;
+
+#ifndef APP_VERSION
+#define APP_VERSION "dev"
+#endif
+
 void fetchGlobalInit() { curl_global_init(CURL_GLOBAL_DEFAULT); }
-void fetchGlobalExit() { curl_global_cleanup(); }
+void fetchGlobalExit() {
+    if (g_curl) curl_easy_cleanup(g_curl);
+    g_curl = nullptr;
+    curl_global_cleanup();
+}
 
 FetchResult httpGet(const std::string& url, const std::vector<std::string>& headers,
                     size_t maxBytes) {
     FetchResult res;
-    CURL* curl = curl_easy_init();
+    if (!g_curl) g_curl = curl_easy_init();
+    CURL* curl = g_curl;
     if (!curl) {
         res.error = "curl init failed";
         return res;
     }
+    // Clears the previous request's options; open connections are kept.
+    curl_easy_reset(curl);
 
     Sink sink{&res.body, maxBytes, false};
     curl_slist* hdrs = nullptr;
@@ -48,7 +64,7 @@ FetchResult httpGet(const std::string& url, const std::vector<std::string>& head
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "NX-Title-Editor/0.6");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "NX-Title-Editor/" APP_VERSION);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     // Only allow http(s), including after redirects. The _STR options arrived
@@ -62,6 +78,7 @@ FetchResult httpGet(const std::string& url, const std::vector<std::string>& head
 #endif
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
 
@@ -78,7 +95,8 @@ FetchResult httpGet(const std::string& url, const std::vector<std::string>& head
     }
 
     curl_slist_free_all(hdrs);
-    curl_easy_cleanup(curl);
+    // The handle (and its connections) stays open for the next request.
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, nullptr);
     return res;
 }
 

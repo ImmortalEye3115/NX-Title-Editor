@@ -7,7 +7,8 @@ and apps from a phone or PC browser.
 Launch it from the Homebrew Menu, then scan the QR code on screen or type the
 address into a browser. Changes only appear on the console after a reboot,
 which you can do from the app by pressing **`-`** twice, or from the web UI with
-**`Reboot Switch`**. Press **`+`** at any time to exit.
+**`Reboot Switch`**. Press **`Y`** for the app's Settings on the Switch, and
+**`+`** at any time to exit.
 
 By [ImmortalEye](https://github.com/ImmortalEye3115).
 
@@ -37,6 +38,27 @@ and shows them on the Switch.
   key from your SteamGridDB account's preferences and paste it into
   **`Settings`** in the web UI. Uploading your own image or using a link works
   without a key.
+- **Auto-fill Icons** (web Settings, under SteamGridDB) grabs the first
+  SteamGridDB result for every Title in your Icon Dimensions. You review the
+  matches before anything is saved; Titles it couldn't fill show up under the
+  red **`!`** filter, with the reason in each Title's editor. It shows its
+  progress and the time remaining, can be stopped at any point, keeps your
+  phone's screen on while it runs, and remembers the games it matched so
+  running it again is quicker.
+- **Backups** save every custom icon, name, publisher and version to
+  `/config/nx-title-editor/backups/`. Make, restore, download (as a zip) or delete
+  them from the web UI (the **`Backups`** button next to Settings), or on the
+  Switch from **`Y`** Settings. A downloaded zip can be restored on any Switch
+  with **`Restore from File`**, and is saved to that Switch's backups too (unless
+  it's already there). Handy before a firmware update: back up, reset, update,
+  then restore.
+- **Rescan** (the web UI's rescan button, or **`Y`** Settings on the Switch) runs
+  on its own screen on the Switch: **`B`** cancels and keeps your current list,
+  **`+`** exits, and the web UI keeps working meanwhile.
+- **Reset All Titles** (in either Settings) removes everything this app wrote,
+  for every Title. Other mods in the same folders are left alone.
+- On the Switch, every confirmation (reboot, restore, delete, reset) is pressed
+  with **`-`**, never **`A`**, so a stray press can't change anything.
 - All settings and the API key are saved in `/config/nx-title-editor/`.
 - Everything the app does is logged to `/config/nx-title-editor/log.txt`. If
   something goes wrong, the full error is in there (the previous run is kept as
@@ -146,13 +168,15 @@ nxlink -a <switch-ip> nx-title-editor.nro
 
 | Path | What it is |
 |---|---|
-| `source/main.cpp` | Startup, URL routes, network watch |
+| `source/main.cpp` | Startup, URL routes, network watch, the Switch's Settings screens |
 | `source/http.cpp/.hpp` | Minimal HTTP server polled from the main loop |
 | `source/titles.cpp/.hpp` | Installed-title listing and icons via the `ns` service |
 | `source/fetch.cpp/.hpp` | Outbound HTTPS via curl (SteamGridDB, links) |
 | `source/storage.cpp/.hpp` | SD card files: settings and icon writes |
+| `source/backups.cpp/.hpp` | Backups: create, list, delete, restore; Reset All Titles |
+| `source/json.cpp/.hpp` | Small JSON reader for `backup.json` |
 | `source/details.cpp/.hpp` | Custom name/publisher/version in sys-ticon's `config.ini` |
-| `source/screen.cpp/.hpp` | The Switch screen: status, QR code, activity log and `log.txt` |
+| `source/screen.cpp/.hpp` | The Switch screen: status, QR code, activity log, menus, confirmations and `log.txt` |
 | `source/qrcodegen.c/.h` | QR code encoder by Project Nayuki (MIT) |
 | `licenses/` | Licences for the QR encoder and Tabler Icons (MIT) |
 | `romfs/web/` | The web page, bundled into the `.nro` |
@@ -163,7 +187,8 @@ nxlink -a <switch-ip> nx-title-editor.nro
 
 | Route | Does |
 |---|---|
-| `GET /api/titles` | Installed games as JSON (with `custom_name`, `custom_publisher`, `custom_version` from `config.ini`), plus `changes` (games changed since the app started). `?refresh=1` does a full rescan |
+| `GET /api/titles` | Installed games as JSON (with `custom_name`, `custom_publisher`, `custom_version` from `config.ini`), plus `changes` (games changed since the app started). `?refresh=1` starts a full rescan and returns `{"rescanning":true}` |
+| `GET /api/rescan` | Rescan progress: `active`, `done`, `total` |
 | `GET /api/icon/<TitleID>` | The game's built-in icon (JPEG) |
 | `GET /api/custom-icon/<TitleID>` | The custom `icon.jpg` on the SD card (`?size=174` for `icon174.jpg`) |
 | `POST /api/custom-icon/<TitleID>?size=256\|174` | Body is a JPEG; writes `icon.jpg` / `icon174.jpg`. Returns `changes` |
@@ -174,6 +199,15 @@ nxlink -a <switch-ip> nx-title-editor.nro
 | `GET /api/sgdb/search?q=` | SteamGridDB game search |
 | `GET /api/sgdb/grids/<id>?style=square\|galaxy\|horizontal\|vertical` | SteamGridDB grids in that style's dimensions |
 | `GET /api/fetch?url=` | Downloads an http(s) image for the browser |
+| `GET /api/backups` | Backups on the SD card (`id`, `date`, `titles`, `bytes`) |
+| `POST /api/backups` | Back up now |
+| `DELETE /api/backups` | Deletes every backup |
+| `DELETE /api/backups/<id>` | Deletes one backup |
+| `GET /api/backups/<id>/backup.json` | A backup's list of Titles and their names, publishers and versions |
+| `GET /api/backups/<id>/atmosphere/contents/<TitleID>/icon.jpg` | A backed-up icon (also `icon174.jpg`) |
+| `POST /api/backups/import` | Starts saving a backup from a zip. Body is its `backup.json`; returns `id`, and `already: true` if the same backup (same `created` and Titles) is on the Switch |
+| `POST /api/backups/<id>/atmosphere/contents/<TitleID>/icon.jpg` | One icon of that upload (also `icon174.jpg`) |
+| `POST /api/backups/<id>/finish` | Finishes the upload; it then appears in the list |
 | `POST /api/reboot` | Reboots the console |
 
 ## Credits

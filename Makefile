@@ -46,7 +46,7 @@ ROMFS	:=	romfs
 
 APP_TITLE	:=	NX Title Editor
 APP_AUTHOR	:=	ImmortalEye
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.1.0
 
 #---------------------------------------------------------------------------------
 # options for code generation

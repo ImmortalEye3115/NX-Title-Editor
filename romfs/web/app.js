@@ -20,6 +20,11 @@ const ICONS = {
     "M14 15a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -4"),
   square: paths("M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14"),
   vertical: paths("M5 5a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2l0 -14"),
+  down: paths("M12 5v14", "M6 13l6 6l6 -6"),
+  check: paths("M5 12l5 5l10 -10"),
+  download: paths("M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2", "M7 11l5 5l5 -5", "M12 4l0 12"),
+  restore: paths("M3.06 13a9 9 0 1 0 .49 -4.087", "M3 4.001v5h5", "M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0"),
+  alert: paths("M12 6v8", "M12 18v.01"),
   refresh: paths("M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4", "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"),
   up: paths("M12 5l0 14", "M18 11l-6 -6", "M6 11l6 -6"),
   x: paths("M18 6l-12 12", "M6 6l12 12"),
@@ -296,6 +301,7 @@ applyTheme(currentTheme());
 // ---- Settings dialog ----
 function openSettings() {
   fillSettingsForm();
+  syncResetAll();
   setStatus($("settingsStatus"), "");
   $("settingsDlg").classList.remove("hidden");
   document.body.classList.add("lb-open");
@@ -368,7 +374,7 @@ $("saveSettings").onclick = async () => {
     // Tick on the button, then close
     const btn = $("saveSettings");
     btn.classList.add("saved");
-    btn.textContent = "✓";
+    btn.innerHTML = `<span class="tick-ico">${ICONS.check}</span>`;
     setTimeout(() => {
       btn.classList.remove("saved");
       btn.textContent = "Save settings";
@@ -417,6 +423,7 @@ function renderList() {
     if (kindFilter === "all174" && !(t.custom_icon174 && !t.custom_icon)) return false;
     if (kindFilter === "stock" && isCustom(t)) return false;
     if (kindFilter === "both" && !(t.custom_icon && t.custom_icon174)) return false;
+    if (kindFilter === "errors" && !autoErrors.has(t.id)) return false;
     return !q || [t.name, shownName(t), t.publisher, t.custom_publisher, t.id]
       .some((v) => v && v.toLowerCase().includes(q));
   });
@@ -459,21 +466,57 @@ function renderList() {
   });
   const label = { all: "games", home: "games with only a custom Home Screen icon",
     all174: "games with only a custom All Software icon", stock: "games with stock icons",
-    both: "games with both icons custom" }[kindFilter];
+    both: "games with both icons custom", errors: "Titles Auto-fill couldn't fill" }[kindFilter];
   $("summary").textContent =
     `${shown.length} of ${titles.length} ${label}` + (q ? ` matching "${q}"` : "") + " · tap a game to change its icon";
 }
 
 async function loadTitles(refresh = false) {
-  $("summary").textContent = refresh ? "Rescanning. Watch the Switch screen for progress..." : "Loading...";
+  if (refresh) return rescan();
+  $("summary").textContent = "Loading...";
   try {
-    const data = await api(`/api/titles${refresh ? "?refresh=1" : ""}`);
+    const data = await api("/api/titles");
     titles = data.titles || [];
     updateChanges(data.changes);
     renderList();
   } catch (e) {
     $("summary").textContent = `Couldn't reach the Switch: ${e.message}`;
   }
+}
+
+// Rescan runs on the Switch in steps (with its own screen, where B cancels it), so the
+// page asks how far it's got until it's done, then loads the new list.
+async function rescan() {
+  const btn = $("refresh"), sum = $("summary");
+  // While it runs, the rescan button becomes a ✕ that cancels it (like B on the Switch).
+  btn.classList.add("cancel");
+  btn.title = btn.ariaLabel = "Cancel rescan";
+  btn.innerHTML = `<span class="ico">${ICONS.x}</span>`;
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try { await api("/api/rescan", { method: "DELETE" }); } catch { /* the poll below finds out */ }
+  };
+  const show = (text) => sum.replaceChildren(spinner(), document.createTextNode(" " + text));
+  show("Rescanning...");
+  let failed = "";
+  try {
+    await api("/api/titles?refresh=1");
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 600));
+      const p = await api("/api/rescan");
+      if (!p.active) break;
+      show(`Rescanning... ${p.done} of ${p.total}`);
+    }
+  } catch (e) {
+    failed = `The rescan failed: ${e.message}`;
+  }
+  btn.classList.remove("cancel");
+  btn.disabled = false;
+  btn.title = btn.ariaLabel = "Rescan";
+  btn.innerHTML = `<span class="ico">${ICONS.refresh}</span>`;
+  btn.onclick = () => loadTitles(true);
+  if (failed) { sum.textContent = failed; return; }
+  await loadTitles();
 }
 
 $("filter").addEventListener("input", () => { syncClear("filter", "filterClear"); renderList(); });
@@ -504,23 +547,24 @@ segChoice("showingSeg", "show", (v) => { showing = v; renderList(); });
 // Filter: All, plus two toggles that match the card indicators exactly.
 // From All, a toggle picks just itself; after that they toggle freely:
 // one on = only that icon custom, both on = both custom, both off = stock.
-const kindState = { all: true, home: false, apps: false };
+const kindState = { all: true, home: false, apps: false, errors: false };
 function syncKindFilter() {
-  for (const k of ["all", "home", "apps"]) {
+  for (const k of ["all", "home", "apps", "errors"]) {
     const btn = document.querySelector(`#kindFilter [data-toggle="${k}"]`);
     btn.classList.toggle("active", kindState[k]);
     btn.setAttribute("aria-pressed", kindState[k]);
   }
-  kindFilter = kindState.all ? "all"
+  kindFilter = kindState.errors ? "errors" : kindState.all ? "all"
     : kindState.home && kindState.apps ? "both"
     : kindState.home ? "home" : kindState.apps ? "all174" : "stock";
   renderList();
 }
-document.querySelectorAll("#kindFilter .seg-btn").forEach((btn) => {
+document.querySelectorAll("#kindFilter .seg-btn, #kindErr").forEach((btn) => {
   btn.onclick = () => {
     const k = btn.dataset.toggle;
-    if (k === "all") Object.assign(kindState, { all: true, home: false, apps: false });
-    else if (kindState.all) Object.assign(kindState, { all: false, home: k === "home", apps: k === "apps" });
+    if (k === "all") Object.assign(kindState, { all: true, home: false, apps: false, errors: false });
+    else if (k === "errors") Object.assign(kindState, { all: kindState.errors, home: false, apps: false, errors: !kindState.errors });
+    else if (kindState.all || kindState.errors) Object.assign(kindState, { all: false, home: k === "home", apps: k === "apps", errors: false });
     else kindState[k] = !kindState[k];
     syncKindFilter();
   };
@@ -585,6 +629,7 @@ function effDetails() {
 }
 
 function renderHeader() {
+  renderErrorNote();
   const t = current, d = effDetails();
   $("edName").textContent = d.name;
   $("edTid").textContent = [t.id, d.version && "v" + d.version, d.publisher].filter(Boolean).join(" · ");
@@ -713,24 +758,41 @@ $("copyAll").onclick = () => copySlot("all", "home");
 // ---- Shared confirmation dialog ----
 // confirmDialog({title, text, warn?, yes, no}) -> Promise<boolean>
 let confirmResolve = null;
-function confirmDialog({ title, text, items = [], note = "", warn = "", yes, no = "Cancel" }) {
+// no: null for a single-button notice (closing it any way counts as that button).
+// plain: the main button isn't destructive, so it isn't red.
+let confirmSingle = false;
+function confirmDialog({ title, text, items = [], note = "", warn = "", yes, no = "Cancel", plain = false }) {
   $("confirmTitle").textContent = title;
   $("confirmText").textContent = text;
-  $("confirmList").replaceChildren(...items.map((x) => Object.assign(document.createElement("li"), { textContent: x })));
+  // An item is text, or { text, sub } with grey subtitle line(s) under it (sub: text or a list).
+  $("confirmList").replaceChildren(...items.map((x) => {
+    const li = document.createElement("li");
+    if (typeof x === "string") li.textContent = x;
+    else {
+      li.textContent = x.text;
+      for (const line of [].concat(x.sub))
+        li.appendChild(Object.assign(document.createElement("span"), { className: "confirm-sub", textContent: line }));
+    }
+    return li;
+  }));
   $("confirmList").classList.toggle("hidden", !items.length);
   $("confirmNote").textContent = note;
   $("confirmNote").classList.toggle("hidden", !note);
   $("confirmWarn").textContent = warn;
   $("confirmWarn").classList.toggle("hidden", !warn);
   $("confirmYes").textContent = yes;
-  $("confirmNo").textContent = no;
+  $("confirmNo").textContent = no || "";
+  confirmSingle = no === null;
+  $("confirmDlg").classList.toggle("single", confirmSingle);
+  $("confirmNo").classList.toggle("hidden", confirmSingle);
+  $("confirmYes").classList.toggle("plain", plain);
   $("confirmDlg").classList.remove("hidden");
-  $("confirmNo").focus();
+  (confirmSingle ? $("confirmYes") : $("confirmNo")).focus();
   return new Promise((resolve) => { confirmResolve = resolve; });
 }
 function closeConfirm(answer) {
   $("confirmDlg").classList.add("hidden");
-  if (confirmResolve) confirmResolve(answer);
+  if (confirmResolve) confirmResolve(confirmSingle || answer);
   confirmResolve = null;
 }
 $("confirmNo").onclick = () => closeConfirm(false);
@@ -845,6 +907,15 @@ async function askDiscard() {
   if (ok) leaveEditor();
 }
 $("backBtn").onclick = () => (isDirty() ? askDiscard() : leaveEditor());
+
+// The logo and name act as a home button: back to the games list (same as Back in the
+// editor, so unsaved changes still ask first), or to the top of the list if already there.
+function goHome() {
+  if (current) return isDirty() ? askDiscard() : leaveEditor();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+$("homeLink").onclick = goHome;
+$("homeLink").onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goHome(); } };
 
 // ---- Which slot picked art goes to; tap a slot to choose ----
 function setTarget(which, reload = true) {
@@ -1087,11 +1158,29 @@ function markPicked() {
 
 // ---- Large view (view only) ----
 // ratio = [w, h] to stretch the image to (slot icons), or null to keep its own shape.
-function showLightbox(src, ratio, caption) {
+// maxLong: cap the long side (px), for small images that would only get blurrier if blown up.
+// switchFile: an icon file from the Switch (256 × 256 or 174 × 174). There's no bigger
+// version, so it's shown at most 2× its real size to stay sharp, with its size and a note.
+function showLightbox(src, ratio, caption, maxLong = 900, switchFile = false) {
   const lb = $("lbImg");
+  $("lbNote").classList.add("hidden");
+  lb.onload = null;
+  if (switchFile) {
+    lb.onload = () => {
+      lb.onload = null;
+      const n = Math.max(lb.naturalWidth, lb.naturalHeight);
+      if (!n) return;
+      const cap = Math.min(maxLong, n * 2);
+      const r = ratio ? ratio[0] / ratio[1] : 1;
+      lb.style.width = `min(92vw, ${Math.round(r >= 1 ? cap : cap * r)}px, calc(72vh * ${r}))`;
+      $("lbCaption").textContent = `${caption} · ${lb.naturalWidth} × ${lb.naturalHeight}`;
+      $("lbNote").classList.remove("hidden");
+    };
+  }
   lb.style.aspectRatio = ratio ? `${ratio[0]} / ${ratio[1]}` : "";
   lb.style.objectFit = ratio ? "fill" : "contain";
-  lb.style.width = ratio ? `min(92vw, 900px, calc(72vh * ${ratio[0] / ratio[1]}))` : "";
+  const r = ratio ? ratio[0] / ratio[1] : 1;
+  lb.style.width = ratio ? `min(92vw, ${Math.round(r >= 1 ? maxLong : maxLong * r)}px, calc(72vh * ${r}))` : "";
   lb.style.maxWidth = ratio ? "" : "min(92vw, 900px)";
   lb.style.height = "auto";
   lb.src = src;
@@ -1100,13 +1189,14 @@ function showLightbox(src, ratio, caption) {
   document.body.classList.add("lb-open");
 }
 
-// A slot's icon, stretched to its screen's shape like on the Switch.
+// A slot's icon, stretched to its screen's shape like on the Switch. Icons are 256 × 256
+// files (that's all the Switch stores), so they're shown at most 2× (512px) to stay sharp.
 function openLightbox(which) {
   const box = which === "home" ? $("artHome") : $("artAll");
   const img = box.querySelector("img");
   if (!img) return;
   const { w, h } = shapeFor(which);
-  showLightbox(img.src, [w, h], `${which === "home" ? "Home Screen" : "All Software"} · ${slotTags[which].textContent}`);
+  showLightbox(img.src, [w, h], `${which === "home" ? "Home Screen" : "All Software"} · ${slotTags[which].textContent}`, 512, true);
 }
 
 // A SteamGridDB image in its original shape, with its size once it loads.
@@ -1294,9 +1384,10 @@ $("sendBtn").onclick = async () => {
     }
     draft.details = null;
     t._v = Date.now();
+    if (autoErrors.delete(t.id)) syncErrorFilter();
     clearTimeout(savedTimer);
     btn.classList.add("saved");
-    btn.textContent = "✓";
+    btn.innerHTML = `<span class="tick-ico">${ICONS.check}</span>`;
     showSaved(true);
     savedTimer = setTimeout(() => {
       btn.classList.remove("saved");
@@ -1370,6 +1461,1197 @@ document.querySelectorAll(".reboot-btn").forEach((btn) => {
     }
   };
 });
+
+// ---------------------------------------------------------------------------
+// Backups (Settings > Backups)
+// A backup is a folder on the SD card, shared with the Switch's own Settings screen:
+//   /config/nx-title-editor/backups/<date>/backup.json
+//   /config/nx-title-editor/backups/<date>/atmosphere/contents/<TitleID>/icon.jpg, icon174.jpg
+// backup.json holds each Title's name, publisher and version ([override_nacp]).
+// Downloading one zips that same layout; a zip can be restored from a file too.
+// ---------------------------------------------------------------------------
+
+// ---- tiny zip reader/writer (store only for writing; store or deflate for reading) ----
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(bytes) { let c = 0xffffffff; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+function makeZip(files) {  // files: [{ name, data: Uint8Array }]
+  const enc = new TextEncoder(), parts = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);  // UTF-8 names
+    h.setUint32(14, crc, true); h.setUint32(18, size, true); h.setUint32(22, size, true); h.setUint16(26, name.length, true);
+    parts.push(new Uint8Array(h.buffer), name, f.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+    c.setUint32(16, crc, true); c.setUint32(20, size, true); c.setUint32(24, size, true); c.setUint16(28, name.length, true);
+    c.setUint32(42, offset, true);
+    central.push(new Uint8Array(c.buffer), name);
+    offset += 30 + name.length + size;
+  }
+  const cdSize = central.reduce((a, b) => a + b.length, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, cdSize, true); e.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: "application/zip" });
+}
+async function readZip(buf) {  // -> Map(name -> Uint8Array)
+  const v = new DataView(buf), u8 = new Uint8Array(buf), dec = new TextDecoder();
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--) if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error("This isn't a zip file.");
+  const count = v.getUint16(eocd + 10, true);
+  let p = v.getUint32(eocd + 16, true);
+  const out = new Map();
+  for (let n = 0; n < count; n++) {
+    if (v.getUint32(p, true) !== 0x02014b50) throw new Error("The zip file is damaged.");
+    const method = v.getUint16(p + 10, true), csize = v.getUint32(p + 20, true);
+    const nlen = v.getUint16(p + 28, true), xlen = v.getUint16(p + 30, true), clen = v.getUint16(p + 32, true);
+    const local = v.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nlen));
+    p += 46 + nlen + xlen + clen;
+    if (name.endsWith("/")) continue;
+    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    const raw = u8.subarray(start, start + csize);
+    if (method === 0) out.set(name, raw.slice());
+    else if (method === 8) {
+      const ds = new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      out.set(name, new Uint8Array(await new Response(ds).arrayBuffer()));
+    } else throw new Error("This zip uses a compression this page can't read.");
+  }
+  return out;
+}
+
+// ---- the Backups popup ----
+let backups = [];
+const fmtSize = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
+// Same format as the Switch screen: "3 Dec 2026  14:40"
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const fmtDate = (iso) => {
+  const d = new Date(iso), p2 = (n) => String(n).padStart(2, "0");
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}  ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+};
+
+// A button showing the spinner while it works: busyButton(btn, "Backing up...") and busyButton(btn) to undo.
+function busyButton(btn, label) {
+  if (label) {
+    btn.dataset.idle = btn.dataset.idle || btn.textContent;
+    btn.disabled = true;
+    btn.classList.add("busy");
+    btn.replaceChildren(spinner(), document.createTextNode(label));
+  } else {
+    btn.classList.remove("busy");
+    btn.disabled = false;
+    if (btn.dataset.idle) btn.textContent = btn.dataset.idle;
+    delete btn.dataset.idle;
+  }
+}
+
+async function loadBackups(showLoading = false) {
+  if (showLoading) {
+    const wait = document.createElement("div");
+    wait.className = "bk-loading";
+    wait.append(spinner(), document.createTextNode("Looking for backups..."));
+    $("backupsList").replaceChildren(wait);
+    $("deleteAllBackups").classList.add("hidden");
+  }
+  try { backups = (await api("/api/backups")).backups || []; }
+  catch (e) { backups = []; $("backupsHint").textContent = `Couldn't read the backups: ${e.message}`; }
+  renderBackups();
+}
+function renderBackups() {
+  const list = $("backupsList");
+  list.innerHTML = "";
+  if (!backups.length) {
+    list.innerHTML = '<p class="bk-empty">No backups yet.</p>';
+  }
+  for (const b of backups) {
+    const row = document.createElement("div");
+    row.className = "bk-row";
+    row.innerHTML = `<div class="bk-text"><div class="bk-date"></div><div class="bk-meta"></div></div>
+      <button class="round-btn bk-btn" data-a="download" title="Download as a zip" aria-label="Download">${ICONS.download}</button>
+      <button class="round-btn bk-btn" data-a="restore" title="Restore" aria-label="Restore">${ICONS.restore}</button>
+      <button class="round-btn bk-btn danger" data-a="delete" title="Delete" aria-label="Delete">${ICONS.trash}</button>`;
+    row.querySelector(".bk-date").textContent = fmtDate(b.date);
+    row.querySelector(".bk-meta").textContent = `${plural(b.titles, "Title", "Titles")} · ${fmtSize(b.bytes)}`;
+    row.querySelector('[data-a="download"]').onclick = () => downloadBackup(b, row);
+    row.querySelector('[data-a="restore"]').onclick = () => restoreFromSwitch(b);
+    row.querySelector('[data-a="delete"]').onclick = () => deleteBackup(b);
+    list.appendChild(row);
+  }
+  $("deleteAllBackups").classList.toggle("hidden", backups.length === 0);
+}
+// fromSettings: show the ← back to Settings. Opened from the header button, Backups is its
+// own top-level popup, so it has no back arrow. (Coming back from Restore keeps whichever it was.)
+let backupsFromSettings = false;
+function openBackups(fromSettings = backupsFromSettings) {
+  backupsFromSettings = fromSettings;
+  $("backupsBack").classList.toggle("hidden", !fromSettings);
+  closeSettings();
+  $("backupsHint").textContent = "";
+  $("backupsDlg").classList.remove("hidden");
+  document.body.classList.add("lb-open");
+  loadBackups(true);
+}
+function closeBackups() {
+  $("backupsDlg").classList.add("hidden");
+  document.body.classList.remove("lb-open");
+}
+$("backupsOpen").onclick = () => openBackups(true);
+$("backupsToggle").onclick = () => openBackups(false);
+$("backupsClose").onclick = closeBackups;
+$("backupsDlg").onclick = (e) => { if (e.target === $("backupsDlg")) closeBackups(); };
+
+$("backupNow").onclick = async () => {
+  const btn = $("backupNow");
+  const n = titles.filter((t) => isCustom(t) || hasDetails(t)).length;
+  if (!n) { $("backupsHint").textContent = "Nothing to back up: no Titles have been customised."; return; }
+  busyButton(btn, "Backing up...");
+  $("restoreFileBtn").disabled = true;
+  try {
+    const r = await api("/api/backups", { method: "POST" });
+    $("backupsHint").textContent = `Saved ${plural(r.backup.titles, "Title", "Titles")} to a new backup on the Switch.`;
+    await loadBackups();
+  } catch (e) {
+    $("backupsHint").textContent = `The backup failed: ${e.message}`;
+  }
+  busyButton(btn);
+  $("restoreFileBtn").disabled = false;
+};
+
+async function deleteBackup(b) {
+  const ok = await confirmDialog({
+    title: "Delete backup?",
+    text: `The backup from ${fmtDate(b.date)} (${plural(b.titles, "Title", "Titles")}) will be permanently deleted.`,
+    yes: "Delete",
+  });
+  if (!ok) return;
+  try { await api(`/api/backups/${encodeURIComponent(b.id)}`, { method: "DELETE" }); }
+  catch (e) { $("backupsHint").textContent = `Couldn't delete it: ${e.message}`; }
+  loadBackups();
+}
+$("deleteAllBackups").onclick = async () => {
+  const total = backups.reduce((a, b) => a + b.bytes, 0);
+  const ok = await confirmDialog({
+    title: "Delete all backups?",
+    text: `${plural(backups.length, "backup", "backups")} (${fmtSize(total)}) will be permanently deleted from /config/nx-title-editor/backups/`,
+    yes: "Delete All",
+  });
+  if (!ok) return;
+  try { await api("/api/backups", { method: "DELETE" }); }
+  catch (e) { $("backupsHint").textContent = `Couldn't delete them: ${e.message}`; }
+  loadBackups();
+};
+
+// A backup on the Switch, read file by file: { manifest, file(path) -> Uint8Array | null }
+function switchSource(b) {
+  const base = `/api/backups/${encodeURIComponent(b.id)}/`;
+  return {
+    label: `Backup from ${fmtDate(b.date)}`,
+    zipName: `NX Title Editor backup ${b.id}.zip`,
+    async manifest() { return api(base + "backup.json"); },
+    async file(path) { const r = await fetch(base + path); return r.ok ? new Uint8Array(await r.arrayBuffer()) : null; },
+  };
+}
+async function downloadBackup(b, row) {
+  const btn = row.querySelector('[data-a="download"]');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.replaceChildren(spinner());
+  // A bar under the row: the Switch sends the icons one at a time.
+  const prog = document.createElement("div");
+  prog.className = "bk-prog";
+  prog.innerHTML = '<div class="auto-progress"><div class="bar"></div></div><span>Preparing zip...</span>';
+  row.classList.add("bk-row-busy");
+  row.appendChild(prog);
+  const step = (n, total) => {
+    prog.querySelector(".bar").style.width = `${(n / total) * 100}%`;
+    prog.querySelector("span").textContent = `Preparing zip... ${n} of ${total} files`;
+  };
+  try {
+    const src = switchSource(b), man = await src.manifest();
+    const files = [{ name: "backup.json", data: new TextEncoder().encode(JSON.stringify(man, null, 2)) }];
+    const paths = [];
+    for (const t of man.titles) for (const f of t.files || []) paths.push(`atmosphere/contents/${t.id}/${f}`);
+    step(0, paths.length);
+    for (const [i, path] of paths.entries()) {
+      const data = await src.file(path);
+      if (data) files.push({ name: path, data });
+      step(i + 1, paths.length);
+    }
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(makeZip(files)), download: src.zipName });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch (e) {
+    $("backupsHint").textContent = `The download failed: ${e.message}`;
+  }
+  prog.remove();
+  row.classList.remove("bk-row-busy");
+  btn.innerHTML = ICONS.download;
+  btn.disabled = false;
+}
+
+// ---- Restore ----
+const rs = { src: null, rows: [], scope: "every", running: false, done: false };
+
+function restoreFromSwitch(b) { openRestore(switchSource(b)); }
+$("restoreFileBtn").onclick = () => $("restoreFile").click();
+$("restoreFile").onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const files = await readZip(await file.arrayBuffer());
+    // Accept a zip with or without one top folder around the backup.
+    const key = [...files.keys()].find((k) => k === "backup.json" || k.endsWith("/backup.json"));
+    if (!key) throw new Error("This zip has no backup.json, so it isn't an NX Title Editor backup.");
+    const prefix = key.slice(0, -"backup.json".length);
+    const manifestText = new TextDecoder().decode(files.get(key));
+    const man = JSON.parse(manifestText);
+    openRestore({
+      label: file.name, fromFile: true, manifestText,
+      async manifest() { return man; },
+      async file(p) { return files.get(prefix + p) || null; },
+    });
+  } catch (err) {
+    $("backupsHint").textContent = err instanceof SyntaxError ? "The backup.json in this zip is damaged." : err.message;
+  }
+};
+
+async function openRestore(src) {
+  let man;
+  try { man = await src.manifest(); }
+  catch (e) { $("backupsHint").textContent = `Couldn't open the backup: ${e.message}`; return; }
+  closeBackups();
+  Object.assign(rs, { src, rows: [], scope: "every", running: false, done: false });
+  busyButton($("restoreGo"));
+  $("restoreFrom").textContent = `${src.label} · ${plural(man.titles.length, "Title", "Titles")}`;
+  $("restoreBar").style.width = "0";
+  $("restoreDlg").classList.remove("hidden");
+  document.body.classList.add("lb-open");
+  const grid = $("restoreGrid");
+  grid.innerHTML = "";
+  for (const bt of man.titles) {
+    const t = titles.find((x) => x.id === bt.id);
+    const r = { bt, t, urls: {}, el: document.createElement("div"), on: false };
+    rs.rows.push(r);
+    grid.appendChild(r.el);
+  }
+  rs.uninstalled = false;
+  renderRestore();
+  // Load the backed-up icons for the rows.
+  for (const r of rs.rows) {
+    for (const f of r.bt.files || []) {
+      const data = await src.file(`atmosphere/contents/${r.bt.id}/${f}`);
+      if (data) r.urls[f] = URL.createObjectURL(new Blob([data], { type: "image/jpeg" }));
+    }
+    r.loaded = true;
+    restoreRow(r);
+  }
+}
+const isCustomised = (t) => !!t && (isCustom(t) || hasDetails(t));
+// Restore all: every installed Title, plus the uninstalled ones if its "Include uninstalled"
+// child option is on. Without customisations: installed Titles that have none.
+const scopeWants = (scope, r) => (!r.t ? scope === "every" && rs.uninstalled : scope === "every" || !isCustomised(r.t));
+function applyRestoreScope() {
+  for (const r of rs.rows) r.on = scopeWants(rs.scope, r);
+}
+// Like the game list filter: selecting Titles by hand lights up whichever option the
+// selection matches, or neither if it matches none.
+function deriveRestoreScope() {
+  const installedMatch = (scope) => rs.rows.every((r) => !r.t || r.on === scopeWants(scope, r));
+  const away = rs.rows.filter((r) => !r.t);
+  const allAway = away.every((r) => r.on), noneAway = away.every((r) => !r.on);
+  if (installedMatch("every") && (allAway || noneAway)) {
+    rs.scope = "every";
+    rs.uninstalled = away.length > 0 && allAway;
+  } else rs.scope = installedMatch("missing") && noneAway ? "missing" : null;
+  syncUninstalledToggle();
+  $("restoreScope").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.v === rs.scope));
+}
+function syncUninstalledToggle() {
+  const away = rs.rows.filter((r) => !r.t).length;
+  const btn = $("restoreUninstalled");
+  btn.classList.toggle("hidden", !away || rs.scope !== "every");
+  btn.setAttribute("aria-pressed", String(!!rs.uninstalled));
+  btn.querySelector(".lbl").textContent = `Include ${plural(away, "uninstalled Title", "uninstalled Titles")}`;
+}
+$("restoreUninstalled").onclick = () => {
+  if (rs.running || rs.done) return;
+  rs.uninstalled = !rs.uninstalled;
+  renderRestore();
+};
+function renderRestore() {
+  $("restoreScope").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.v === rs.scope));
+  syncUninstalledToggle();
+  if (!rs.done) applyRestoreScope();
+  rs.rows.forEach(restoreRow);
+  restoreSummary();
+}
+$("restoreScope").querySelectorAll(".seg-btn").forEach((b) => (b.onclick = () => { if (rs.running || rs.done) return; rs.scope = b.dataset.v; renderRestore(); }));
+
+function restoreRow(r) {
+  const row = r.el, bt = r.bt;
+  row.className = "auto-row" + (r.state === "failed" ? " failed" : !r.on && !r.state ? " off" : "") +
+    (rs.running || rs.done ? "" : " pick");
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  row.innerHTML = "";
+  const arts = document.createElement("div");
+  arts.className = "arts";
+  const files = (bt.files || []).filter((f) => r.urls[f]);
+  for (const f of files) {
+    const which = f === "icon.jpg" ? "home" : "all";
+    const { w: sw, h: sh } = shapeFor(which);
+    const img = document.createElement("img");
+    img.src = r.urls[f];
+    img.alt = which === "home" ? "Home Screen" : "All Software";
+    img.title = `${img.alt} · tap to enlarge`;
+    const k = Math.min(60 / sw, 48 / sh);
+    img.style.width = `${Math.round(sw * k)}px`;
+    img.style.height = `${Math.round(sh * k)}px`;
+    img.onclick = (e) => { e.stopPropagation(); showLightbox(r.urls[f], [sw, sh], `${img.alt} · ${bt.name}`, 512, true); };
+    arts.appendChild(img);
+  }
+  if (!files.length) arts.innerHTML = r.loaded ? '<span class="empty">No icons</span>' : '<span class="empty wait"></span>';
+  const text = document.createElement("div");
+  text.className = "text";
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = bt.name || bt.id;
+  const m = document.createElement("div");
+  m.className = "match";
+  const what = [];
+  if (bt.custom_name) what.push(`“${bt.custom_name}”`);
+  if (bt.custom_version) what.push(`v${bt.custom_version}`);
+  m.textContent = !r.t ? "Not installed on this Switch"
+    : r.state === "failed" ? r.reason
+    : isCustomised(r.t) && !r.state ? "Already customised" + (what.length ? ` · ${what.join(" · ")}` : "")
+    : what.length ? what.join(" · ") : "Icons only";
+  if (!r.t || (isCustomised(r.t) && !r.state)) m.classList.add("note");
+  const tid = document.createElement("div");
+  tid.className = "tid-line";
+  tid.textContent = bt.id;
+  text.append(name, m, tid);
+  const kind = r.state === "failed" ? "failed" : r.state === "saved" ? "done" : r.state === "doing" ? "doing" : r.on ? "ready" : "off";
+  row.append(arts, text, tickEl(kind));
+  const toggle = () => { if (rs.running || rs.done) return; r.on = !r.on; restoreRow(r); deriveRestoreScope(); restoreSummary(); };
+  row.onclick = toggle;
+  row.onkeydown = (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); } };
+}
+function restoreSummary() {
+  if (rs.running || rs.done) return;
+  const on = rs.rows.filter((r) => r.on).length;
+  const missing = rs.rows.filter((r) => !r.t).length;
+  const custom = rs.rows.filter((r) => isCustomised(r.t)).length;
+  $("restoreStatus").textContent = !on && custom && rs.scope === "missing"
+    ? `${plural(custom, "Title already has", "Titles already have")} customisations. Choose Restore all, or select Titles to restore them anyway.`
+    : `${plural(on, "Title", "Titles")} will be restored.` +
+      (missing && !rs.uninstalled ? ` ${missing} ${missing === 1 ? "isn't" : "aren't"} installed on this Switch.` : "") +
+      " Select Titles to leave them unchanged.";
+  const go = $("restoreGo");
+  go.textContent = on ? `Restore ${plural(on, "Title", "Titles")}` : "Restore";
+  go.disabled = !on;
+  go.classList.toggle("danger", rs.rows.some((r) => r.on && isCustomised(r.t)));
+}
+
+$("restoreGo").onclick = async () => {
+  if (rs.done) return closeRestore();
+  const todo = rs.rows.filter((r) => r.on);
+  const over = todo.filter((r) => isCustomised(r.t)).length;
+  if (over) {
+    const ok = await confirmDialog({
+      title: "Replace current customisations?",
+      text: `${plural(over, "Title", "Titles")} already ${over === 1 ? "has" : "have"} custom icons or details, which will be overwritten.`,
+      warn: "This can't be undone. A reboot will be required to see these changes.",
+      yes: "Continue",
+    });
+    if (!ok) return;
+  }
+  rs.running = true;
+  rs.rows.forEach((r) => r.el && r.el.classList.remove("pick"));
+  busyButton($("restoreGo"), "Restoring...");
+  let done = 0, failed = 0;
+  const step = () => {
+    $("restoreBar").style.width = `${(done / todo.length) * 100}%`;
+    $("restoreStatus").textContent = `Restoring... ${done} of ${plural(todo.length, "Title", "Titles")}`;
+  };
+  step();
+  for (const r of todo) {
+    const id = r.bt.id;
+    r.state = "doing";
+    restoreRow(r);
+    try {
+      // Restoring puts the Title back exactly as backed up: clear what's there first.
+      if (r.t && isCustom(r.t)) updateChanges((await api(`/api/custom-icon/${id}?size=all`, { method: "DELETE" })).changes);
+      if (r.t && hasDetails(r.t)) updateChanges((await api(`/api/details/${id}`, { method: "DELETE" })).changes);
+      for (const f of r.bt.files || []) {
+        const data = await rs.src.file(`atmosphere/contents/${id}/${f}`);
+        if (!data) throw new Error(`${f} is missing from the backup`);
+        const size = f === "icon.jpg" ? 256 : 174;
+        updateChanges((await api(`/api/custom-icon/${id}?size=${size}`, { method: "POST", body: new Blob([data], { type: "image/jpeg" }) })).changes);
+        if (r.t) { if (size === 256) r.t.custom_icon = true; else r.t.custom_icon174 = true; }
+      }
+      if (r.bt.custom_name || r.bt.custom_version) {
+        const body = new URLSearchParams({ name: r.bt.custom_name || "", publisher: r.bt.custom_publisher || "", version: r.bt.custom_version || "" });
+        updateChanges((await api(`/api/details/${id}`, { method: "POST", body })).changes);
+        if (r.t) Object.assign(r.t, { custom_name: r.bt.custom_name || "", custom_publisher: r.bt.custom_publisher || "", custom_version: r.bt.custom_version || "" });
+      }
+      if (r.t) r.t._v = Date.now();
+      r.state = "saved";
+    } catch (e) {
+      failed++;
+      r.state = "failed";
+      r.reason = `Couldn't restore: ${e.message}`;
+    }
+    r.on = false;
+    restoreRow(r);
+    done++;
+    step();
+  }
+  // A backup restored from a zip is also saved to the Switch, so it's in the Backups
+  // list from now on. The Switch skips it if the same backup is already there.
+  let saved = "";
+  if (rs.src.fromFile) {
+    $("restoreGo").replaceChildren(spinner(), document.createTextNode("Saving backup..."));
+    $("restoreStatus").textContent = "Saving this backup to the Switch...";
+    try { saved = " " + (await saveBackupToSwitch(rs.src)); }
+    catch (e) { saved = ` The backup couldn't be saved to the Switch: ${e.message}`; }
+  }
+  rs.running = false;
+  rs.done = true;
+  const ok = done - failed;
+  $("restoreStatus").textContent = `Restored ${plural(ok, "Title", "Titles")}` +
+    (failed ? `. ${failed} failed.` : ". Reboot to see them on the Switch.") + saved;
+  const go = $("restoreGo");
+  busyButton(go);
+  go.textContent = "Done";
+  go.classList.remove("danger");
+  renderList();
+  if (current) { renderSlots(); renderHeader(); }
+};
+// Uploads a zip's backup to the Switch: backup.json first (the Switch says if it already
+// has this backup), then each icon, then "finish". A failed upload is removed again.
+async function saveBackupToSwitch(src) {
+  const man = await src.manifest();
+  const start = await api("/api/backups/import", { method: "POST", body: src.manifestText });
+  if (start.already) return "This backup is already on the Switch.";
+  const base = `/api/backups/${encodeURIComponent(start.id)}/`;
+  try {
+    for (const t of man.titles || []) for (const f of t.files || []) {
+      const path = `atmosphere/contents/${t.id}/${f}`;
+      const data = await src.file(path);
+      if (data) await api(base + path, { method: "POST", body: new Blob([data], { type: "image/jpeg" }) });
+    }
+    await api(base + "finish", { method: "POST" });
+    return "Backup saved to the Switch.";
+  } catch (e) {
+    try { await api(base.slice(0, -1), { method: "DELETE" }); } catch { /* leave it; the Switch clears it at start-up */ }
+    throw e;
+  }
+}
+function closeRestore() {
+  if (rs.running) return;
+  $("restoreDlg").classList.add("hidden");
+  document.body.classList.remove("lb-open");
+  for (const r of rs.rows) Object.values(r.urls).forEach((u) => URL.revokeObjectURL(u));
+}
+$("restoreClose").onclick = closeRestore;
+$("restoreDlg").onclick = (e) => { if (e.target === $("restoreDlg")) closeRestore(); };
+
+// ---------------------------------------------------------------------------
+// Reset All Titles (Settings > All Titles)
+// Removes only what this app writes: icon.jpg, icon174.jpg and the [override_nacp]
+// section of config.ini. Everything else in the Title ID folders is left alone.
+// ---------------------------------------------------------------------------
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+function syncResetAll() {
+  const n = titles.filter((t) => isCustom(t) || hasDetails(t)).length;
+  $("resetAllBtn").disabled = n === 0 || resetAllRunning;
+  if (!resetAllRunning) $("resetAllBtn").textContent = "Reset All Titles";
+  $("resetAllHint").textContent = n
+    ? "Removes every custom icon, name, publisher and version from all Titles."
+    : "No Titles have been customised.";
+}
+let resetAllRunning = false;
+
+$("resetAllBtn").onclick = async () => {
+  const list = titles.filter((t) => isCustom(t) || hasDetails(t));
+  if (!list.length) return;
+  const dir = "/atmosphere/contents/<TitleID>/";
+  const items = [];
+  if (list.some((t) => t.custom_icon)) items.push({ text: "Home Screen Icons", sub: dir + "icon.jpg" });
+  if (list.some((t) => t.custom_icon174)) items.push({ text: "All Software Icons", sub: dir + "icon174.jpg" });
+  if (list.some(hasDetails))
+    items.push({ text: "Custom names, publishers and versions", sub: [dir + "config.ini", "(The [override_nacp] section in config.ini)"] });
+  const ok = await confirmDialog({
+    title: "Reset All Titles?",
+    text: `This will remove all customisations from ${plural(list.length, "Title", "Titles")}, including:`,
+    items,
+    note: "Nothing else in the /atmosphere/contents/ folders is touched: other mods like romfs, exefs, cheats and other config.ini settings stay as they are.",
+    warn: "Make a backup if you wish to restore your current setup.",
+    yes: "Reset All",
+  });
+  if (!ok) return;
+  // This wipes everything, so ask twice.
+  const sure = await confirmDialog({
+    title: "Are you sure?",
+    text: `Every custom icon, name, publisher and version on ${plural(list.length, "Title", "Titles")} will be permanently deleted.`,
+    warn: "This can't be undone.",
+    yes: "Delete Everything",
+  });
+  if (!sure) return;
+
+  resetAllRunning = true;
+  const btn = $("resetAllBtn");
+  btn.disabled = true;
+  let done = 0, failed = 0;
+  const step = () => (btn.textContent = `Resetting... ${done} of ${list.length}`);
+  step();
+  for (const t of list) {
+    try {
+      if (isCustom(t)) {
+        const r = await api(`/api/custom-icon/${t.id}?size=all`, { method: "DELETE" });
+        t.custom_icon = t.custom_icon174 = false;
+        updateChanges(r.changes);
+      }
+      if (hasDetails(t)) {
+        const r = await api(`/api/details/${t.id}`, { method: "DELETE" });
+        t.custom_name = t.custom_publisher = t.custom_version = "";
+        updateChanges(r.changes);
+      }
+      t._v = Date.now();
+    } catch {
+      failed++;
+    }
+    done++;
+    step();
+  }
+  resetAllRunning = false;
+  syncResetAll();
+  $("resetAllHint").textContent = failed
+    ? `Reset ${plural(done - failed, "Title", "Titles")}. ${failed} couldn't be reset; the log on the Switch has the details.`
+    : `Reset ${plural(done, "Title", "Titles")}. Reboot to see the changes.`;
+  renderList();
+  if (current) { renderSlots(); renderHeader(); }
+};
+
+// 8-segment spinner in the theme colour. The segments stay still; only the bright one moves round.
+function spinner(cls = "") {
+  const el = document.createElement("span");
+  el.className = ("spin " + cls).trim();
+  el.setAttribute("aria-hidden", "true");
+  el.innerHTML = "<i></i>".repeat(8);
+  return el;
+}
+// Row ticks (Auto-fill and Restore lists):
+// pending = outlined grey tick (not searched yet), ready / doing = outlined tick in the
+// theme colour (art found, waiting or being saved), done = filled tick (saved),
+// failed = red circle with ✕, off = empty circle (unticked).
+function tickEl(kind) {
+  const el = document.createElement("span");
+  el.className = `tick tick-${kind}`;
+  // The ✕ is drawn across the whole circle (same 24-unit grid), so it can't land off-centre.
+  el.innerHTML = kind === "failed"
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/></svg>'
+    : kind === "off" ? "" : ICONS.check;
+  return el;
+}
+
+// ---------------------------------------------------------------------------
+// Auto-fill Icons (Settings > All Games): first SteamGridDB result for every game
+// ---------------------------------------------------------------------------
+const auto = { slots: "both", scope: "missing", results: [], running: false, stop: false, paused: null, userScroll: 0,
+  paint: () => {}, stopText: () => "" };
+
+function autoShapeName(which) {
+  const v = which === "home" ? settings.home_shape : settings.all_shape;
+  const opt = [...$("homeShapeSel").options].find((o) => o.value === v);
+  return opt ? opt.textContent : v;
+}
+const autoSlotList = () => (auto.slots === "both" ? ["home", "all"] : [auto.slots]);
+// Slots this game needs, given the options.
+function autoNeeds(t) {
+  return autoSlotList().filter((w) => auto.scope === "every" || !hasCustom(t, w));
+}
+
+function renderAutoSetup() {
+  for (const [id, key] of [["autoSlots", "slots"], ["autoScope", "scope"]])
+    $(id).querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.v === auto[key]));
+  $("autoShapes").textContent = autoSlotList()
+    .map((w) => `${w === "home" ? "Home Screen" : "All Software"}: ${autoShapeName(w)}`).join(" · ") +
+    ". Change these in settings.";
+  const n = titles.filter((t) => autoNeeds(t).length).length;
+  $("autoScopeHint").textContent = auto.scope === "every"
+    ? `${n} games. Icons you've already customised will be replaced.`
+    : `${n} games are missing ${auto.slots === "both" ? "a custom icon" : "this custom icon"}.`;
+  $("autoNoKey").classList.toggle("hidden", settings.has_sgdb_key);
+  $("autoStart").disabled = !settings.has_sgdb_key || n === 0;
+}
+for (const [id, key] of [["autoSlots", "slots"], ["autoScope", "scope"]])
+  $(id).querySelectorAll(".seg-btn").forEach((b) => (b.onclick = () => { auto[key] = b.dataset.v; renderAutoSetup(); }));
+
+function openAuto() {
+  closeSettings();
+  $("autoSetup").classList.remove("hidden");
+  $("autoRun").classList.add("hidden");
+  $("autoRunHead").classList.add("hidden");
+  renderAutoSetup();
+  $("autoDlg").classList.remove("hidden");
+  document.body.classList.add("lb-open");
+}
+async function closeAuto() {
+  if (auto.saved) return finishAuto();
+  if (auto.saving) {
+    // Stopping a save shows what was saved; it doesn't close.
+    await askStopAuto();
+    return;
+  }
+  if (auto.running) {
+    if (!(await askStopAuto())) return;
+  } else if (auto.results.some((r) => r.on) && !$("autoSave").classList.contains("hidden") && !auto.saved) {
+    const ok = await confirmDialog({ title: "Discard these icons?", text: "None of the icons found have been saved.", yes: "Discard" });
+    if (!ok) return;
+  }
+  $("autoDlg").classList.add("hidden");
+  document.body.classList.remove("lb-open");
+}
+$("autoFillOpen").onclick = openAuto;
+$("autoClose").onclick = closeAuto;
+$("autoDlg").onclick = (e) => { if (e.target === $("autoDlg")) closeAuto(); };
+
+// ---- Titles Auto-fill couldn't fill ----
+// Kept until the page reloads or Auto-fill runs again. The Errors filter only
+// appears while there are some; a Title leaves the list once it's saved in the editor.
+const autoErrors = new Map();  // title id -> reason
+
+// After a finished run: close, and if anything wasn't filled, say so and offer to show them.
+async function finishAuto() {
+  autoErrors.clear();
+  for (const r of auto.results) if (r.state === "none" || r.state === "failed") autoErrors.set(r.t.id, r.reason || "Auto-fill couldn't find an icon.");
+  auto.saved = false;
+  auto.results = [];
+  $("autoDlg").classList.add("hidden");
+  document.body.classList.remove("lb-open");
+  syncErrorFilter();
+  // The warning waits until you're back on the home page (see below).
+  autoWarnPending = autoErrors.size > 0;
+  maybeAutoWarn();
+}
+
+// Auto-fill's "Failed to find icons" warning only appears once you're back on the
+// home page with nothing open on top, however you get there: Done, ✕, or going
+// back to Settings and looking around first.
+let autoWarnPending = false, autoWarnTimer = 0;
+const popups = [...document.querySelectorAll(".modal-backdrop, .lightbox")];
+const homeIsClear = () => !current && popups.every((el) => el.classList.contains("hidden"));
+function maybeAutoWarn() {
+  cancelAnimationFrame(autoWarnTimer);
+  // Check on the next frame: going from one popup to the next briefly closes both,
+  // and by then the next one is open. Nothing visible happens in between.
+  autoWarnTimer = requestAnimationFrame(async () => {
+    if (!autoWarnPending || !autoErrors.size || !homeIsClear()) return;
+    autoWarnPending = false;
+    const n = autoErrors.size;
+    const view = await confirmDialog({
+      title: "Warning",
+      text: `Failed to find icons for ${n} ${n === 1 ? "Title" : "Titles"}.`,
+      yes: "View",
+      no: null,
+      plain: true,
+    });
+    if (view) {
+      if (current) location.hash = "";
+      Object.assign(kindState, { all: false, home: false, apps: false, errors: true });
+      syncKindFilter();
+      window.scrollTo({ top: 0 });
+    }
+  });
+}
+{
+  const watch = new MutationObserver(maybeAutoWarn);
+  for (const el of popups) watch.observe(el, { attributes: true, attributeFilter: ["class"] });
+  window.addEventListener("hashchange", maybeAutoWarn);
+}
+
+function syncErrorFilter() {
+  $("kindErr").classList.toggle("hidden", autoErrors.size === 0);
+  $("kindFilter").classList.toggle("has-errors", autoErrors.size > 0);
+  if (!autoErrors.size && kindState.errors) {
+    Object.assign(kindState, { all: true, home: false, apps: false, errors: false });
+    syncKindFilter();
+  }
+  renderErrorNote();
+}
+
+function renderErrorNote() {
+  const reason = current && autoErrors.get(current.id);
+  $("autoErrNote").classList.toggle("hidden", !reason);
+  $("autoErrNote").textContent = reason || "";
+}
+
+// One row per Title: its icon(s), the Title name with the SteamGridDB game it matched
+// under it, and a tick. Tap the row to untick; tap an icon to see it enlarged.
+// States: wait → searching → found / none; then saving → saved / failed.
+function autoCard(r) {
+  const card = r.el || (r.el = document.createElement("div"));
+  const busy = r.state === "searching" || r.state === "saving";
+  card.className = "auto-row" +
+    (r.state === "wait" || r.state === "searching" ? " wait" : "") + (busy ? " now" : "") +
+    (r.state === "none" ? " none" : "") + (r.state === "failed" ? " failed" : "") +
+    (r.state === "found" && !r.on ? " off" : "") +
+    (r.state === "found" && !auto.running && !auto.saving ? " pick" : "");
+  card.setAttribute("role", "button");
+  card.tabIndex = r.state === "found" ? 0 : -1;
+  card.innerHTML = "";
+  const arts = document.createElement("div");
+  arts.className = "arts";
+  if (r.picks && ["found", "saving", "saved", "failed"].includes(r.state)) {
+    // Same image for both icons (same shape): show it once.
+    const shown = r.needs.filter((w, i) => i === 0 || r.picks[w].url !== r.picks[r.needs[0]].url);
+    for (const w of shown) {
+      const { w: sw, h: sh } = shapeFor(w);
+      const label = shown.length < r.needs.length ? "Home Screen and All Software" : w === "home" ? "Home Screen" : "All Software";
+      const img = document.createElement("img");
+      img.src = r.picks[w].thumb || r.picks[w].url;
+      img.alt = label;
+      img.title = `${label} · tap to enlarge`;
+      // Fit the icon's shape inside a 60 × 48 box, so wide (92:43) and tall (2:3) shapes
+      // both keep their real proportions.
+      const k = Math.min(60 / sw, 48 / sh);
+      img.style.width = `${Math.round(sw * k)}px`;
+      img.style.height = `${Math.round(sh * k)}px`;
+      img.onclick = (e) => {
+        e.stopPropagation();
+        // The full-size image, not the small thumbnail used in the row.
+        showLightbox(r.picks[w].url, [sw, sh], `${label} · ${r.match}`);
+      };
+      arts.appendChild(img);
+    }
+    if (r.state === "saving") {
+      const over = document.createElement("span");
+      over.className = "art-busy";
+      over.appendChild(spinner());
+      arts.appendChild(over);
+    }
+  } else if (r.state === "none") {
+    arts.innerHTML = '<span class="empty">No match</span>';
+  } else if (r.state === "searching") {
+    const box = document.createElement("span");
+    box.className = "empty busy";
+    box.appendChild(spinner());
+    arts.appendChild(box);
+  } else {
+    arts.innerHTML = '<span class="empty wait"></span>';
+  }
+  const text = document.createElement("div");
+  text.className = "text";
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = r.t.name;  // the original name: it's what was searched
+  name.title = name.textContent;
+  const m = document.createElement("div");
+  m.className = "match";
+  if (r.state === "none") {
+    m.textContent = r.error === "No art in this shape" ? "No art in this shape on SteamGridDB"
+      : r.error === "Search failed" ? "The SteamGridDB search failed" : "No games matched on SteamGridDB";
+  } else if (r.state === "failed") {
+    m.classList.add("fail");
+    m.textContent = "Couldn’t be saved";
+    m.title = r.reason || "";
+  } else if (r.match) {
+    m.innerHTML = '<span class="hook">↳</span> ';
+    m.append(r.match);
+    m.title = `SteamGridDB: ${r.match}`;
+  } else if (r.state === "searching") {
+    m.classList.add("now-lbl");
+    m.textContent = "Searching...";
+  } else {
+    m.textContent = "Waiting";
+  }
+  text.append(name, m);
+  card.append(arts, text);
+  const kind = { wait: "pending", searching: "pending", found: r.on ? "ready" : "off", saving: "doing", saved: "done",
+    failed: "failed", none: "failed" }[r.state];
+  if (kind) card.appendChild(tickEl(kind));
+  const toggle = () => {
+    if (r.state !== "found" || auto.running || auto.saving) return;
+    r.on = !r.on;
+    autoCard(r);
+    autoSummary();
+  };
+  card.onclick = toggle;
+  card.onkeydown = (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); } };
+  return card;
+}
+
+function autoSummary() {
+  const found = auto.results.filter((r) => r.state === "found");
+  const on = found.filter((r) => r.on).length;
+  const none = auto.results.length - found.length;
+  autoHead({
+    bar: 100,
+    main: `Found icons for ${found.length} of ${auto.results.length} games`,
+    time: auto.searchTook || "",
+    sub: (none ? `${none} with no match. ` : "") + "Select Titles to leave them unchanged.",
+  });
+  $("autoSave").textContent = on ? `Save ${on} ${on === 1 ? "game" : "games"}` : "Save";
+  $("autoSave").disabled = !on;
+  // "All games" can replace icons that were already customised.
+  $("autoSave").classList.toggle("danger", auto.scope === "every");
+}
+
+// The progress header: bar, main line, time on the right, counts under it.
+function autoHead({ bar, main, time = "", sub = "", paused = false }) {
+  $("autoBar").style.width = `${bar}%`;
+  $("autoBar").classList.toggle("paused", paused);
+  $("autoStatus").textContent = main;
+  $("autoTime").textContent = time;
+  $("autoSub").textContent = sub;
+}
+// "1 minute 20 seconds" / "45 seconds"
+function durationText(sec) {
+  const s = Math.max(1, Math.round(sec));
+  const m = Math.floor(s / 60), r = s % 60;
+  const parts = [];
+  if (m) parts.push(`${m} ${m === 1 ? "minute" : "minutes"}`);
+  if (r || !m) parts.push(`${r} ${r === 1 ? "second" : "seconds"}`);
+  return parts.join(" ");
+}
+// "45 seconds remaining", from how fast it's actually going. Blank until there's enough to go on.
+function timeLeft(start, done, total) {
+  const spent = (Date.now() - start) / 1000;
+  if (done < 2 || spent < 2 || done >= total) return "";
+  return `${durationText((spent / done) * (total - done))} remaining`;
+}
+const tookText = (ms) => `Completed in ${durationText(ms / 1000)}`;
+
+// Keep the list on the Titles being worked on, unless you've just scrolled it yourself.
+function autoFollow(r) {
+  if (Date.now() - auto.userScroll < 4000 || !r.el) return;
+  r.el.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+{
+  const modal = $("autoDlg").querySelector(".modal");
+  for (const ev of ["wheel", "touchmove", "keydown", "mousedown"])
+    modal.addEventListener(ev, () => (auto.userScroll = Date.now()), { passive: true });
+}
+
+// Keep the screen on while Auto-fill runs, so a phone doesn't lock partway through.
+// The Wake Lock API only works on https pages, and the Switch serves plain http, so the
+// fallback plays a tiny silent video (no sound track, muted) on a loop: phones stay awake
+// for video, and muted video doesn't pause music or other videos. If neither works,
+// ask for the page to be kept open instead.
+const AWAKE_MP4 = "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAANJbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAnN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAHrbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAAKABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABlm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAVZzdGJsAAAAtnN0c2QAAAAAAAAAAQAAAKZhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABFUxhdmM2MC4zMS4xMDIgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAALGF2Y0MBQsAK/+EAFWdCwAraewEQAAADABAAAAMBQPEiagEABGjOPIAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAXEAAAFxAAAAAYc3R0cwAAAAAAAAABAAAACgAABAAAAAAUc3RzcwAAAAAAAAABAAAAAQAAABxzdHNjAAAAAAAAAAEAAAABAAAACgAAAAEAAAA8c3RzegAAAAAAAAAAAAAACgAAApEAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAJAAAACQAAAAkAAAAUc3RjbwAAAAAAAAABAAADeQAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNjAuMTYuMTAwAAAACGZyZWUAAALqbWRhdAAAAnsGBf//d9xF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjQgcjMxMDggMzFlMTlmOSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjMgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0xIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDE6MHgxIG1lPWhleCBzdWJtZT0yIHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTAgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0wIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PTAgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBzdGl0Y2hhYmxlPTEgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtleWludD0yNTAga2V5aW50X21pbj0xMCBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTEwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAAA5liIQEv///D0UAASBfgAAAAAVBmiAS9QAAAAVBmkAS9QAAAAVBmmAS9QAAAAVBmoAS9QAAAAVBmqAS9QAAAAVBmsAS9QAAAAVBmuAS9QAAAAVBmwAR9QAAAAVBmyAQ9Q==";
+const AWAKE_WEBM = "data:video/webm;base64,GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAKyEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggKc7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiECPQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYgjDlk0zo0ft5yBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAX14QDgibCBELqBEJqBAhJUw2f8c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY2MC4xNi4xMDBzc9ZjwItjxYgjDlk0zo0ft2fIoUWjh0VOQ09ERVJEh5RMYXZjNjAuMzEuMTAyIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnVA9+eBAKOjgQAAgBACAJ0BKhAAEAAARwiFhYiFhIgCAgAMDWAA/v+rUICjlYEAZACxAQABEBAAGAAYWC/0AAgAAKOVgQDIALEBAAEQEAAYABhYL/QACAAAo5WBASwAsQEAARAQABgAGFgv9AAIAACjlYEBkACxAQABEBAAGAAYWC/0AAgAAKOVgQH0ALEBAAEQEAAYABhYL/QACAAAo5WBAlgAsQEAARAQABgAGFgv9AAIAACjlYECvACxAQABEBAUYABhYL/QACAAAKOVgQMgALEBAAEQEAAYABhYL/QACAAAo5WBA4QAsQEAARAQABgAGFgv9AAIAAAcU7trkbuPs4EAt4r3gQHxggGf8IED";
+let wakeLock = null, awakeVideo = null;
+function awakeVideoEl() {
+  if (awakeVideo) return awakeVideo;
+  const v = document.createElement("video");
+  v.muted = true;
+  v.loop = true;
+  v.setAttribute("muted", "");
+  v.setAttribute("playsinline", "");
+  v.setAttribute("aria-hidden", "true");
+  v.disablePictureInPicture = true;
+  v.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
+  for (const [src, type] of [[AWAKE_WEBM, "video/webm"], [AWAKE_MP4, "video/mp4"]]) {
+    const s = document.createElement("source");
+    s.src = src;
+    s.type = type;
+    v.appendChild(s);
+  }
+  // Some phones don't loop very short videos reliably: jump back before the end.
+  v.addEventListener("timeupdate", () => { if (v.currentTime > 0.5) v.currentTime = 0; });
+  document.body.appendChild(v);
+  return (awakeVideo = v);
+}
+async function keepAwake(on) {
+  auto.awake = on;
+  const note = $("autoKeepOpen");
+  if (!on) {
+    try { if (wakeLock) await wakeLock.release(); } catch { /* already released */ }
+    wakeLock = null;
+    if (awakeVideo) awakeVideo.pause();
+    note.classList.add("hidden");
+    return;
+  }
+  if (window.isSecureContext && navigator.wakeLock) {
+    try {
+      wakeLock = await navigator.wakeLock.request("screen");
+      note.classList.add("hidden");
+      return;
+    } catch { /* fall back to the video */ }
+  }
+  try {
+    await awakeVideoEl().play();
+    note.classList.add("hidden");
+  } catch {
+    note.classList.remove("hidden");
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (auto.awake && document.visibilityState === "visible") keepAwake(true);
+});
+
+// SteamGridDB games already matched (and saved) for each Title, so running Auto-fill
+// again skips the search step for them. Kept in this browser.
+const MATCH_KEY = "nxte-sgdb-matches";
+function knownMatches() {
+  try { return JSON.parse(localStorage.getItem(MATCH_KEY)) || {}; } catch { return {}; }
+}
+function rememberMatch(titleId, game) {
+  const all = knownMatches();
+  all[titleId] = { id: game.id, name: game.name };
+  try { localStorage.setItem(MATCH_KEY, JSON.stringify(all)); } catch { /* storage full or blocked */ }
+}
+
+// Downloads art. SteamGridDB's image server is tried directly first, which skips the
+// Switch's Wi-Fi both ways; if the browser isn't allowed to read it, the Switch fetches it
+// instead (and stays the route for the rest of this visit).
+let directArt = null;  // null: not tried yet, true: works, false: blocked
+async function artBlob(url) {
+  if (directArt !== false && /^https:\/\/[a-z0-9-]+\.steamgriddb\.com\//i.test(url)) {
+    try {
+      const res = await fetch(url, { mode: "cors", credentials: "omit" });
+      if (res.ok) { directArt = true; return await res.blob(); }
+    } catch { /* blocked (CORS) or offline */ }
+    if (directArt === null) directArt = false;
+  }
+  const res = await fetch(`/api/fetch?url=${encodeURIComponent(url)}`);
+  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+  return res.blob();
+}
+
+async function autoSearch(r) {
+  try {
+    const known = knownMatches()[r.t.id];
+    const game = known || ((await api(`/api/sgdb/search?q=${encodeURIComponent(cleanName(r.t.name))}`)).data || [])[0];
+    if (!game) { r.state = "none"; r.reason = "No games matched this Title on SteamGridDB."; return; }
+    r.match = game.name;
+    r.game = game;
+    r.picks = {};
+    const byStyle = {};
+    for (const w of r.needs) {
+      const style = styleForShape(shapeFor(w));
+      if (!byStyle[style]) {
+        const g = await api(`/api/sgdb/grids/${game.id}?style=${style}`);
+        byStyle[style] = (g.data || [])[0] || null;
+      }
+      if (!byStyle[style]) {
+        r.state = "none";
+        r.error = "No art in this shape";
+        r.reason = `No ${autoShapeName(w)} art was found on SteamGridDB for "${game.name}".`;
+        return;
+      }
+      r.picks[w] = byStyle[style];
+    }
+    r.state = "found";
+    r.on = true;
+  } catch (e) {
+    r.state = "none";
+    r.error = "Search failed";
+    r.reason = `The SteamGridDB search failed: ${e.message}`;
+  }
+}
+
+// Run fn over items, a few at a time. While a Stop popup is open, no new item starts.
+async function pool(items, size, fn) {
+  let i = 0;
+  const worker = async () => {
+    while (i < items.length && !auto.stop) {
+      if (auto.paused) { await auto.paused; continue; }
+      await fn(items[i++]);
+    }
+  };
+  await Promise.all(Array.from({ length: size }, worker));
+}
+
+// Cancel / ✕ while running: pause, ask, then stop or carry on.
+async function askStopAuto() {
+  if (auto.paused || auto.stop) return false;
+  let release;
+  auto.paused = new Promise((r) => (release = r));
+  auto.paint();
+  const ok = await confirmDialog(auto.saving
+    ? { title: "Stop saving?", text: auto.stopText(), yes: "Stop" }
+    : { title: "Stop Auto-fill?", text: "Nothing has been saved yet.", yes: "Stop" });
+  if (ok) {
+    auto.stop = true;
+    $("autoStop").textContent = "Stopping...";
+    $("autoStop").disabled = true;
+  }
+  auto.paused = null;
+  release();
+  auto.paint();
+  return ok;
+}
+$("autoStop").onclick = askStopAuto;
+
+$("autoStart").onclick = async () => {
+  const list = titles.filter((t) => autoNeeds(t).length);
+  auto.results = list.map((t) => ({ t, needs: autoNeeds(t), state: "wait", on: false }));
+  auto.running = true;
+  auto.stop = false;
+  auto.saved = false;
+  auto.userScroll = 0;
+  $("autoSetup").classList.add("hidden");
+  $("autoRun").classList.remove("hidden");
+  $("autoRunHead").classList.remove("hidden");
+  $("autoSave").classList.add("hidden");
+  $("autoStop").classList.remove("hidden");
+  $("autoStop").disabled = false;
+  $("autoStop").textContent = "Cancel";
+  const grid = $("autoGrid");
+  grid.innerHTML = "";
+  auto.results.forEach((r) => grid.appendChild(autoCard(r)));
+  keepAwake(true);
+  const total = auto.results.length, start = Date.now();
+  let done = 0;
+  auto.paint = () => {
+    const found = auto.results.filter((r) => r.state === "found").length;
+    autoHead(auto.paused
+      ? { bar: (done / total) * 100, main: `Paused · ${done} of ${total} searched`, paused: true }
+      : { bar: (done / total) * 100, main: `Searching... ${done} of ${total}`, time: timeLeft(start, done, total),
+          sub: `${found} found · ${done - found} not found` });
+  };
+  auto.paint();
+  const clock = setInterval(() => auto.paint(), 1000);
+  await pool(auto.results, 3, async (r) => {
+    r.state = "searching";
+    autoCard(r);
+    autoFollow(r);
+    await autoSearch(r);
+    autoCard(r);
+    done++;
+    auto.paint();
+  });
+  clearInterval(clock);
+  auto.searchTook = tookText(Date.now() - start);
+  auto.running = false;
+  keepAwake(false);
+  // Games not reached after Stop are dropped.
+  auto.results = auto.results.filter((r) => {
+    if (r.state === "wait") { r.el.remove(); return false; }
+    return true;
+  });
+  auto.results.forEach((r) => r.state === "found" && r.el.classList.add("pick"));
+  $("autoStop").classList.add("hidden");
+  $("autoSave").classList.remove("hidden");
+  autoSummary();
+  if (auto.results.length && !auto.results.some((r) => r.state === "found")) {
+    auto.saved = true;  // nothing to save: this run is finished
+    $("autoSave").classList.remove("danger");
+    $("autoSave").textContent = "Done";
+    $("autoSave").disabled = false;
+  }
+};
+
+$("autoSave").onclick = async () => {
+  if (auto.saved) return closeAuto();
+  const todo = auto.results.filter((r) => r.state === "found" && r.on);
+  if (auto.scope === "every") {
+    const over = todo.filter((r) => r.needs.some((w) => hasCustom(r.t, w))).length;
+    const ok = await confirmDialog({
+      title: "Replace custom icons?",
+      text: over
+        ? `This will overwrite the existing custom icons of ${plural(over, "Title", "Titles")}.`
+        : "This will overwrite any existing custom icons.",
+      warn: "This can't be undone. A reboot will be required to see these changes.",
+      yes: "Continue",
+    });
+    if (!ok) return;
+  }
+  auto.saving = true;
+  auto.stop = false;
+  auto.userScroll = 0;
+  auto.results.forEach((r) => r.el && r.el.classList.remove("pick"));
+  $("autoSave").classList.add("hidden");
+  $("autoStop").classList.remove("hidden");
+  $("autoStop").disabled = false;
+  $("autoStop").textContent = "Cancel";
+  keepAwake(true);
+  const total = todo.length, start = Date.now();
+  let done = 0, failed = 0;
+  auto.stopText = () => `Icons for ${done - failed} of ${total} games have been saved. The rest will be left unchanged.`;
+  auto.paint = () => {
+    autoHead(auto.paused
+      ? { bar: (done / total) * 100, main: `Paused · ${done - failed} of ${total} saved`, paused: true }
+      : { bar: (done / total) * 100, main: `Saving icons... ${done} of ${total}`, time: timeLeft(start, done, total),
+          sub: `${done - failed} saved · ${failed} failed` });
+    // Icons still being written when the popup opened finish; keep its count right.
+    if (auto.paused && !$("confirmDlg").classList.contains("hidden")) $("confirmText").textContent = auto.stopText();
+  };
+  auto.paint();
+  const clock = setInterval(() => auto.paint(), 1000);
+  await pool(todo, 2, async (r) => {
+    r.state = "saving";
+    autoCard(r);
+    autoFollow(r);
+    try {
+      const bitmaps = {};
+      for (const w of r.needs) {
+        const url = r.picks[w].url;
+        if (!bitmaps[url]) bitmaps[url] = await createImageBitmap(await artBlob(url));
+        const size = w === "home" ? 256 : 174;
+        const out = await api(`/api/custom-icon/${r.t.id}?size=${size}`, { method: "POST", body: await toJpeg({ bitmap: bitmaps[url] }, size) });
+        if (w === "home") r.t.custom_icon = true; else r.t.custom_icon174 = true;
+        updateChanges(out.changes);
+      }
+      r.t._v = Date.now();
+      r.on = false;
+      r.state = "saved";
+      if (r.game) rememberMatch(r.t.id, r.game);
+    } catch (e) {
+      failed++;
+      r.state = "failed";
+      r.reason = `The icon couldn't be saved: ${e.message}`;
+    }
+    autoCard(r);
+    done++;
+    auto.paint();
+  });
+  clearInterval(clock);
+  keepAwake(false);
+  const cancelled = auto.stop;
+  auto.stop = false;
+  auto.saving = false;
+  auto.saved = true;
+  $("autoStop").classList.add("hidden");
+  $("autoSave").classList.remove("hidden", "danger");
+  $("autoSave").textContent = "Done";
+  $("autoSave").disabled = false;
+  const ok = done - failed;
+  autoHead({
+    bar: cancelled ? (done / total) * 100 : 100,
+    main: cancelled || failed ? `Saved ${ok} of ${total} games` : `Saved ${ok} ${ok === 1 ? "game" : "games"}`,
+    time: cancelled ? `Stopped after ${durationText((Date.now() - start) / 1000)}` : tookText(Date.now() - start),
+    sub: (failed ? `${failed} failed. Try ${failed === 1 ? "it" : "them"} one at a time. ` : "") +
+      (ok ? `Reboot to see ${failed ? "the rest" : "them"} on the Switch.` : ""),
+  });
+  renderList();
+  if (current) renderSlots();
+};
+
+// Popups: a divider and fade appear under the pinned header once scrolled.
+document.querySelectorAll(".modal").forEach((m) => {
+  const update = () => m.classList.toggle("scrolled", m.scrollTop > 2);
+  m.addEventListener("scroll", update, { passive: true });
+  new MutationObserver(update).observe(m.closest(".modal-backdrop"), { attributes: true, attributeFilter: ["class"] });
+});
+
+// ---- Back arrows: popups opened from Settings go back one level ----
+// Auto-fill and Backups go back to Settings; Restore goes back to Backups.
+// Each still asks first if closing would lose something (a search in progress, unsaved results).
+$("autoBack").onclick = async () => {
+  await closeAuto();
+  // Any "Failed to find icons" warning waits until you're back on the home page.
+  if ($("autoDlg").classList.contains("hidden")) openSettings();
+};
+$("backupsBack").onclick = () => { closeBackups(); openSettings(); };
+$("restoreBack").onclick = () => { closeRestore(); if ($("restoreDlg").classList.contains("hidden")) openBackups(backupsFromSettings); };
 
 // ---------------------------------------------------------------------------
 (async () => {

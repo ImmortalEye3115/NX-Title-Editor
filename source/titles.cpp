@@ -134,52 +134,73 @@ void saveCache(const std::map<u64, TitleInfo>& titles) {
 
 }  // namespace
 
-Result scanTitles(std::vector<TitleInfo>& out, bool full, ScanStats& stats, const ScanProgress& progress) {
-    stats = ScanStats{};
+TitleScan::~TitleScan() { free(ctrl_); }
+
+Result TitleScan::begin(bool full) {
+    full_ = full;
+    stats_ = ScanStats{};
+    result_.clear();
+    toRead_.clear();
+    next_ = 0;
     std::vector<u64> ids;
     Result rc = listApplicationIds(ids);
     if (R_FAILED(rc)) return rc;
 
     std::map<u64, TitleInfo> cache = full ? std::map<u64, TitleInfo>{} : loadCache();
-    stats.fromCache = !full && !cache.empty();
+    stats_.fromCache = !full && !cache.empty();
+    cacheWasEmpty_ = cache.empty();
 
     // Which installed titles need reading?
-    std::vector<u64> toRead;
     for (u64 id : ids)
-        if (!cache.count(id)) toRead.push_back(id);
+        if (!cache.count(id)) toRead_.push_back(id);
     std::set<u64> installed(ids.begin(), ids.end());
     for (const auto& kv : cache)
-        if (!installed.count(kv.first)) stats.removed++;
-
-    std::map<u64, TitleInfo> result;
+        if (!installed.count(kv.first)) stats_.removed++;
     for (u64 id : ids)
-        if (cache.count(id)) result[id] = cache[id];
+        if (cache.count(id)) result_[id] = cache[id];
 
-    if (!toRead.empty()) {
-        NsApplicationControlData* ctrl = allocControlData();
-        if (!ctrl) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-        for (size_t i = 0; i < toRead.size(); i++) {
-            if (progress) progress((int)i, (int)toRead.size());
-            result[toRead[i]] = readTitleInfo(toRead[i], ctrl);
-        }
-        if (progress) progress((int)toRead.size(), (int)toRead.size());
-        free(ctrl);
+    if (!toRead_.empty() && !ctrl_) {
+        ctrl_ = allocControlData();
+        if (!ctrl_) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
-    stats.newTitles = (int)toRead.size();
+    return 0;
+}
 
-    if (full || !toRead.empty() || stats.removed > 0 || cache.empty()) saveCache(result);
+bool TitleScan::step(int count) {
+    for (int n = 0; n < count && next_ < toRead_.size(); n++, next_++)
+        result_[toRead_[next_]] = readTitleInfo(toRead_[next_], ctrl_);
+    return next_ >= toRead_.size();
+}
 
+void TitleScan::finish(std::vector<TitleInfo>& out, ScanStats& stats) {
+    stats_.newTitles = (int)toRead_.size();
+    if (full_ || !toRead_.empty() || stats_.removed > 0 || cacheWasEmpty_) saveCache(result_);
     out.clear();
-    for (const auto& kv : result) {
+    for (const auto& kv : result_) {
         if (kv.second.readable)
             out.push_back(kv.second);
         else
-            stats.skipped++;
+            stats_.skipped++;
     }
     std::sort(out.begin(), out.end(), [](const TitleInfo& a, const TitleInfo& b) {
         return lower(a.name) < lower(b.name);
     });
-    stats.total = (int)out.size();
+    stats_.total = (int)out.size();
+    stats = stats_;
+    free(ctrl_);
+    ctrl_ = nullptr;
+}
+
+Result scanTitles(std::vector<TitleInfo>& out, bool full, ScanStats& stats, const ScanProgress& progress) {
+    TitleScan scan;
+    Result rc = scan.begin(full);
+    if (R_FAILED(rc)) return rc;
+    while (true) {
+        if (progress) progress(scan.done(), scan.total());
+        if (scan.step(1)) break;
+    }
+    if (progress) progress(scan.total(), scan.total());
+    scan.finish(out, stats);
     return 0;
 }
 

@@ -26,21 +26,37 @@
 // to a job label means "busy with this", and a frozen "Ready" means a hang.
 
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace screen {
 
 enum class LogKind { Ok, Error, Info };
-enum class Mode { Normal, ConfirmReboot, Rebooting };
+enum class Mode { Normal, Menu, Confirm, Progress, Rebooting };
+
+// A row in a console menu or list. Rows with a group start a new group with that heading.
+struct MenuRow {
+    std::string group;
+    std::string label;
+    std::string value;  // right-aligned, grey
+    bool danger = false;
+};
+using Keys = std::vector<std::pair<std::string, std::string>>;  // footer chips: {"A", "Select"}
 
 void init(const char* version);
+// Start-up is done: show the screen (it's held back until now so it appears complete).
+void ready();
 void showAddress(const std::string& url, const std::string& note);
 void showError(const std::string& line1, const std::string& line2 = "");
 
 // Status next to the spinner. busy=true (orange) for jobs, false (white)
 // for states waiting on you.
 void setStatus(const std::string& status, bool busy);
-// Back to the resting status for the current mode: "Ready" / "Confirm reboot".
+// Back to the resting status: "Ready", or the progress screen's own job ("Rescanning...").
 void setIdle();
+// The same, 1.5 s from now unless another job starts first. Web requests use this, so
+// a burst of them (Auto-fill) shows one steady status instead of flickering to "Ready".
+void idleSoon();
 // Advances the spinner if enough time has passed. Call often.
 void tick();
 
@@ -66,8 +82,21 @@ unsigned logCount();
 void setNetwork(bool ok);
 
 Mode mode();
-void showRebootConfirm();
+// Subtitle: "N Change(s) will be visible after a reboot.", none when there are no changes.
+void showRebootConfirm(int changes);
+// A list screen (Settings, or a list of backups). intro: grey line above the rows (lists);
+// hint: grey lines near the bottom, or a mint message when hintIsMessage.
+void showMenu(const std::string& title, const std::string& intro, const std::vector<MenuRow>& rows, int sel,
+              const std::vector<std::string>& hint, bool hintIsMessage, const Keys& keys);
+// Red band confirmation: band holds 1-2 lines (the first is the big spaced-out question).
+void showConfirm(const std::string& title, const std::vector<std::string>& band, const std::vector<std::string>& sub,
+                 const Keys& keys);
 void showNormal();
+// A full-screen progress view (a rescan): heading, bar, "34 of 77 Titles", an optional
+// grey note and footer keys. The header status stays on `status` until it's left.
+void showProgress(const std::string& title, const std::string& status, const std::string& heading, const std::string& unit,
+                  const std::string& note, int done, int total, const Keys& keys);
+void updateProgress(int done, int total);
 void showRebooting();
 
 // Keeps printable ASCII only (the console font can't show ™, ®, CJK...).

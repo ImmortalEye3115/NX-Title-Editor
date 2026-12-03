@@ -13,7 +13,7 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="brand">
+    <div class="brand" id="homeLink" role="link" tabindex="0" title="Back to the games list" aria-label="NX Title Editor, back to the games list">
       <svg class="sw-logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 23.606 23.606">
         <g id="Layer_1_copy" data-name="Layer 1 copy">
           <g transform="translate(-1.369 0)">
@@ -30,6 +30,7 @@
       <h1><span class="nx">NX</span> Title Editor</h1>
     </div>
     <div class="head-btns">
+      <button id="backupsToggle" class="ghost-btn round-btn" title="Backups" aria-label="Backups"><span class="ico" data-icon="restore"></span></button>
       <button id="settingsToggle" class="ghost-btn round-btn" title="Settings" aria-label="Settings"><span class="ico" data-icon="settings"></span></button>
       <button id="aboutToggle" class="ghost-btn round-btn about-btn" title="About" aria-label="About">?</button>
     </div>
@@ -63,6 +64,7 @@
           <button class="seg-btn kind-btn kind-toggle" data-toggle="home" aria-pressed="false" title="Custom Home Screen icon"><span class="ico" data-icon="home"></span></button>
           <button class="seg-btn kind-btn kind-toggle" data-toggle="apps" aria-pressed="false" title="Custom All Software icon"><span class="ico" data-icon="grid"></span></button>
           </div>
+          <button id="kindErr" class="ghost-btn icon-only kind-err hidden" data-toggle="errors" aria-pressed="false" title="Titles Auto-fill couldn't fill" aria-label="Show Titles Auto-fill couldn't fill"><span class="ico" data-icon="alert"></span></button>
         </div>
       </div>
     </div>
@@ -81,6 +83,7 @@
         </div>
         <button id="resetBtn" class="back-btn reset-btn" title="Reset to Defaults" aria-label="Reset to Defaults"><span class="ico" data-icon="trash"></span></button>
       </div>
+      <p id="autoErrNote" class="err-note hidden"></p>
       <div class="slots-row">
         <div class="slot-col">
           <div class="slot targeted" id="slotHome" data-target="home" title="Tap to pick art for this screen">
@@ -173,6 +176,7 @@
   <button id="lbClose" class="lb-close" aria-label="Close"><span class="ico" data-icon="x"></span></button>
   <img id="lbImg" alt="">
   <p id="lbCaption" class="lb-caption"></p>
+  <p id="lbNote" class="lb-note hidden">This is the icon's real size on the Switch, so it can't be shown any larger without blurring.</p>
 </div>
 
 <!-- Settings dialog -->
@@ -209,6 +213,15 @@
 
 
     <section class="set-group">
+      <h4>App Theme</h4>
+      <div class="seg seg-fill" id="themeSeg">
+        <button type="button" class="seg-btn" data-theme="auto">Auto</button>
+        <button type="button" class="seg-btn" data-theme="light">Light</button>
+        <button type="button" class="seg-btn" data-theme="dark">Dark</button>
+      </div>
+    </section>
+
+    <section class="set-group">
       <h4>SteamGridDB</h4>
       <div class="field">
         <div class="field-head">
@@ -216,11 +229,16 @@
           <a href="https://www.steamgriddb.com/profile/preferences/api" target="_blank" rel="noopener">Get a key ↗</a>
         </div>
         <span class="search-field key-field">
-          <input id="sgdbKey" type="password" autocomplete="off" placeholder="Paste your key">
+          <input id="sgdbKey" type="text" class="masked" name="nxte-sgdb" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+            data-1p-ignore data-lpignore="true" data-bwignore="true" data-form-type="other" placeholder="Paste your key">
           <button type="button" class="clear-btn hidden" id="sgdbKeyClear" aria-label="Clear"><span class="ico" data-icon="x"></span></button>
         </span>
       </div>
       <p class="hint">The key will be saved to /config/nx-title-editor/sgdb_key.txt</p>
+      <hr class="set-divider">
+      <button type="button" id="autoFillOpen" class="set-action">Auto-fill Icons</button>
+      <p class="hint">Grabs the first SteamGridDB result for every Title, in your Icon Dimensions. You can review everything before it's saved.</p>
+      <p class="match-warn">Games with similar names may be matched with the wrong Titles.</p>
     </section>
 
     <section class="set-group">
@@ -263,15 +281,6 @@
     </section>
 
     <section class="set-group">
-      <h4>App Theme</h4>
-      <div class="seg seg-fill" id="themeSeg">
-        <button type="button" class="seg-btn" data-theme="auto">Auto</button>
-        <button type="button" class="seg-btn" data-theme="light">Light</button>
-        <button type="button" class="seg-btn" data-theme="dark">Dark</button>
-      </div>
-    </section>
-
-    <section class="set-group">
       <h4>Editing</h4>
       <label class="field">When you pick a Home Screen icon, the All Software icon should:
         <select id="allDefault">
@@ -289,13 +298,123 @@
       <p id="portHint" class="hint"></p>
     </section>
 
+    <section class="set-group">
+      <h4>Backups</h4>
+      <button type="button" id="backupsOpen" class="set-action">Manage Backups</button>
+      <p class="hint">Back up, restore or delete your custom icons, names, publishers and versions.</p>
+    </section>
+
+    <section class="set-group">
+      <h4>Reset</h4>
+      <button type="button" id="resetAllBtn" class="set-reboot">Reset All Titles</button>
+      <p id="resetAllHint" class="hint">Removes every custom icon, name, publisher and version from all Titles.</p>
+    </section>
+
     <div class="row set-save">
       <button id="saveSettings">Save settings</button>
       <span id="settingsStatus" class="status"></span>
     </div>
+  </div>
+</div>
 
-    <hr class="set-divider">
-    <button class="reboot-btn set-reboot">Reboot Switch</button>
+<!-- Auto-fill Icons: search every game, review, save -->
+<div id="autoDlg" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="autoTitle">
+  <div class="modal settings-modal auto-modal">
+    <div class="modal-pin">
+      <div class="modal-head">
+        <button id="autoBack" class="clear-btn modal-back" title="Back to Settings" aria-label="Back to Settings"><span class="ico" data-icon="left"></span></button>
+        <h3 id="autoTitle">Auto-fill Icons</h3>
+        <button id="autoClose" class="clear-btn modal-close" aria-label="Close"><span class="ico" data-icon="x"></span></button>
+      </div>
+      <div id="autoRunHead" class="auto-run-head hidden">
+        <div class="auto-progress big"><div id="autoBar"></div></div>
+        <div class="run-line"><span id="autoStatus" class="run-main"></span><span id="autoTime" class="run-left"></span></div>
+        <p id="autoSub" class="run-sub"></p>
+        <p id="autoKeepOpen" class="keep-open hidden">Keep this page open until Auto-fill finishes.</p>
+        <p class="match-warn">Make sure the correct Game has been matched with each Title, as a Game with a similar name may have been matched instead.</p>
+      </div>
+    </div>
+
+    <div id="autoSetup">
+      <section class="set-group">
+        <h4>Icons</h4>
+        <div class="seg seg-fill" id="autoSlots">
+          <button type="button" class="seg-btn" data-v="both">Both</button>
+          <button type="button" class="seg-btn" data-v="home"><span class="ico" data-icon="home"></span>Home Screen</button>
+          <button type="button" class="seg-btn" data-v="all"><span class="ico" data-icon="grid"></span>All Software</button>
+        </div>
+        <p id="autoShapes" class="hint"></p>
+      </section>
+      <section class="set-group">
+        <h4>Games</h4>
+        <div class="seg seg-fill" id="autoScope">
+          <button type="button" class="seg-btn" data-v="missing">Without custom icons</button>
+          <button type="button" class="seg-btn" data-v="every">All games</button>
+        </div>
+        <p id="autoScopeHint" class="hint"></p>
+      </section>
+      <p class="match-warn">Games with similar names may be matched with the wrong Titles.</p>
+      <p id="autoNoKey" class="modal-warn hidden">Add your SteamGridDB API key in Settings first.</p>
+      <button id="autoStart" class="full-btn">Find Icons</button>
+    </div>
+
+    <div id="autoRun" class="hidden">
+      <div id="autoGrid" class="auto-grid"></div>
+      <div class="auto-actions">
+        <button id="autoStop" class="set-outline">Cancel</button>
+        <button id="autoSave" class="hidden">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Backups: list of backups on the Switch, back up now, restore from a file -->
+<div id="backupsDlg" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backupsTitle">
+  <div class="modal settings-modal bk-modal">
+    <div class="modal-head">
+      <button id="backupsBack" class="clear-btn modal-back" title="Back to Settings" aria-label="Back to Settings"><span class="ico" data-icon="left"></span></button>
+        <h3 id="backupsTitle">Backups</h3>
+      <button id="backupsClose" class="clear-btn modal-close" aria-label="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="bk-actions">
+      <button id="backupNow" class="full-btn">Back Up Now</button>
+      <button id="restoreFileBtn" class="set-action">Restore from File</button>
+      <input type="file" id="restoreFile" accept=".zip,application/zip" hidden>
+    </div>
+    <p class="hint bk-path">Backups are saved on the Switch in /config/nx-title-editor/backups/</p>
+    <p id="backupsHint" class="bk-status" aria-live="polite"></p>
+    <div id="backupsList" class="bk-list"></div>
+    <div class="bk-foot">
+      <button id="deleteAllBackups" class="set-reboot">Delete All Backups</button>
+    </div>
+  </div>
+</div>
+
+<!-- Restore: review what's in a backup, then write it -->
+<div id="restoreDlg" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="restoreTitle">
+  <div class="modal settings-modal auto-modal">
+    <div class="modal-pin">
+      <div class="modal-head">
+        <button id="restoreBack" class="clear-btn modal-back" title="Back to Backups" aria-label="Back to Backups"><span class="ico" data-icon="left"></span></button>
+        <h3 id="restoreTitle">Restore Backup</h3>
+        <button id="restoreClose" class="clear-btn modal-close" aria-label="Close"><span class="ico" data-icon="x"></span></button>
+      </div>
+      <p id="restoreFrom" class="muted small"></p>
+      <div class="seg seg-fill" id="restoreScope">
+        <button type="button" class="seg-btn" data-v="every">Restore all</button>
+        <button type="button" class="seg-btn" data-v="missing">Without customisations</button>
+      </div>
+      <!-- Child of Restore all: only shown with it, and only when the backup has Titles this Switch doesn't -->
+      <button type="button" id="restoreUninstalled" class="sub-toggle hidden" aria-pressed="false">
+        <span class="box"></span><span class="lbl"></span>
+      </button>
+      <div class="auto-progress big"><div id="restoreBar"></div></div>
+      <p id="restoreStatus" class="muted small"></p>
+    </div>
+    <div id="restoreGrid" class="auto-grid"></div>
+    <div class="auto-actions">
+      <button id="restoreGo">Restore</button>
+    </div>
   </div>
 </div>
 

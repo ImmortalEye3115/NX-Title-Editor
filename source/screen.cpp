@@ -6,6 +6,7 @@
 
 #include <switch.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -57,6 +58,17 @@ int g_qrCells = 0;  // QR size in cells (0 = no QR)
 int g_spin = 0;
 u64 g_lastSpinNs = 0;
 Mode g_mode = Mode::Normal;
+std::string g_title;  // shown after the version on Settings screens: " • Settings"
+// The status shown when nothing is running ("Ready"), or the screen's own job while it shows one.
+std::string g_rest = "Ready";
+bool g_restBusy = false;
+u64 g_idleAt = 0;  // when set: go back to g_rest at this time (see idleSoon)
+// Progress screen (a rescan)
+struct {
+    std::string heading, unit, note;
+    int done = 0, total = 0;
+    Keys keys;
+} g_prog;
 unsigned g_logCount = 0;
 
 struct LogLine {
@@ -66,6 +78,14 @@ struct LogLine {
     bool spans;  // message row: title holds the message, no Item column
 };
 std::deque<LogLine> g_log;
+
+// Nothing is shown until start-up has finished (the address and QR code are known), so
+// the screen appears once, complete, instead of drawing without the QR code and then
+// jumping. A slow first scan (no cache yet) shows straight away, for its progress bar.
+bool g_hold = true;
+void present() {
+    if (!g_hold) consoleUpdate(NULL);
+}
 
 void at(int row, int col) { printf("\x1b[%d;%dH", row, col); }
 
@@ -166,12 +186,18 @@ void drawHeader() {
     for (int r = 1; r <= kHeaderRows; r++) fill(r, 1, kCols, kBarBg);
     at(2, 3);
     printf("%s%sNX Title Editor %s%s%s", kBarBg, kAccent, kMuted, g_version.c_str(), kReset);
+    if (!g_title.empty()) {
+        at(2, 27);
+        printf("%s%s\x07 %s%s", kBarBg, kText, g_title.c_str(), kReset);  // \x07: the font's bullet (CP437)
+    }
 }
 
 void drawHeaderStatus() {
     // Right-aligned on the bar: "<status>  <spinner>" ending at column 78
-    std::string st = clip(g_status, 46);
-    fill(2, kCols - 50, 50, kBarBg);
+    // With a screen title (" • Restore a backup", up to column 45), the status gets less room.
+    int room = g_title.empty() ? 46 : 28;
+    std::string st = clip(g_status, room);
+    fill(2, kCols - room - 4, room + 4, kBarBg);
     at(2, kCols - 2 - (int)st.size() - 2);
     printf("%s%s%s  %s%c%s", kBarBg, g_busy ? kAccent : kText, st.c_str(), kText, spinnerChars[g_spin], kReset);
 }
@@ -191,12 +217,17 @@ void drawKeys(const char* const* keys, const char* const* labels, int n, int sta
     }
 }
 
-void drawFooter() {
+void drawKeyList(const Keys& keys) {
     for (int r = kFooterTop; r <= kFooterTop + 2; r++) fill(r, 1, kCols, kBarBg);
-    static const char* const keys[] = {"A", "-", "+"};
-    static const char* const labels[] = {"Full rescan", "Reboot", "Exit"};
-    drawKeys(keys, labels, 3, 3);
+    std::vector<const char*> k, l;
+    for (const auto& p : keys) {
+        k.push_back(p.first.c_str());
+        l.push_back(p.second.c_str());
+    }
+    drawKeys(k.data(), l.data(), (int)k.size(), 3);
 }
+
+void drawFooter() { drawKeyList({{"Y", "Settings"}, {"-", "Reboot"}, {"+", "Exit"}}); }
 
 void drawQr(const std::string& url) {
     static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(8)];
@@ -366,7 +397,75 @@ void drawNormal() {
     drawNetwork();
     drawGames();
     drawLog();
-    consoleUpdate(NULL);
+    present();
+}
+
+// Menu / list screen state, kept so the spinner and status can redraw over it.
+struct {
+    std::string intro;
+    std::vector<MenuRow> rows;
+    int sel = 0;
+    std::vector<std::string> hint;
+    bool hintIsMessage = false;
+    Keys keys;
+} g_menu;
+
+struct {
+    std::vector<std::string> band, sub;
+    Keys keys;
+} g_confirm;
+
+// One row, three cells tall; the selected one is a full-width mint bar.
+void drawMenuRow(int top, const MenuRow& r, bool sel) {
+    if (sel)
+        for (int k = 0; k < 3; k++) fill(top + k, 3, 76, kChipBg);
+    const char* bg = sel ? kChipBg : "";
+    at(top + 1, 6);
+    printf("%s%s%s%s", bg, sel ? kChipFg : r.danger ? kErr : kText, clip(r.label, 44).c_str(), kReset);
+    if (!r.value.empty()) {
+        std::string v = clip(r.value, 30);
+        at(top + 1, 78 - (int)v.size());
+        printf("%s%s%s%s", bg, sel ? kChipFg : kMuted, v.c_str(), kReset);
+    }
+}
+
+void drawMenu() {
+    printf("%s\x1b[2J", kReset);
+    drawHeader();
+    drawHeaderStatus();
+    const auto& m = g_menu;
+    bool grouped = !m.rows.empty() && !m.rows[0].group.empty();
+    if (grouped) {
+        int row = 6;
+        for (size_t i = 0; i < m.rows.size(); i++) {
+            if (!m.rows[i].group.empty()) {
+                if (i) row += 1;
+                at(row, 6);
+                printf("%s%s%s", kMuted, m.rows[i].group.c_str(), kReset);
+                row += 1;
+            }
+            drawMenuRow(row, m.rows[i], (int)i == m.sel);
+            row += 3;
+        }
+    } else {
+        if (!m.intro.empty()) {
+            at(6, 6);
+            printf("%s%s%s", kMuted, clip(m.intro, 72).c_str(), kReset);
+        }
+        // Up to 11 rows fit; scroll so the selected one is always visible.
+        const int first = 9, fit = 11;
+        int n = (int)m.rows.size(), off = 0;
+        if (n > fit) off = std::min(std::max(0, m.sel - fit / 2), n - fit);
+        for (int i = off; i < n && i < off + fit; i++) drawMenuRow(first + (i - off) * 3, m.rows[i], i == m.sel);
+        if (off > 0) { at(first - 1, 77); printf("%s^%s", kMuted, kReset); }
+        if (off + fit < n) { at(first + fit * 3, 77); printf("%sv%s", kMuted, kReset); }
+    }
+    for (size_t i = 0; i < m.hint.size() && i < 2; i++) {
+        at(38 + (int)i * 2, 6);
+        printf("%s%s%s", m.hintIsMessage ? kAccent : kMuted, clip(m.hint[i], 72).c_str(), kReset);
+    }
+    drawKeyList(m.keys);
+    present();
 }
 
 void drawConfirm() {
@@ -374,16 +473,51 @@ void drawConfirm() {
     drawHeader();
     drawHeaderStatus();
     // Full-width red band, edge to edge
-    const int bandTop = 19, bandRows = 5;
+    const int bandTop = 18, bandRows = 7;
     for (int r = 0; r < bandRows; r++) fill(bandTop + r, 1, kCols, kRedBg);
-    const char* word = "R E B O O T ?";
-    at(bandTop + bandRows / 2, (kCols - 13) / 2 + 1);
-    printf("%s%s%s%s", kRedBg, kRedFg, word, kReset);
-    for (int r = kFooterTop; r <= kFooterTop + 2; r++) fill(r, 1, kCols, kBarBg);
-    static const char* const keys[] = {"-", "B"};
-    static const char* const labels[] = {"Reboot", "Cancel"};
-    drawKeys(keys, labels, 2, 3);
-    consoleUpdate(NULL);
+    // Lines are two rows apart, centred in the band: one line sits on the middle row.
+    const int lines = (int)std::min<size_t>(g_confirm.band.size(), 2);
+    const int firstRow = bandTop + (bandRows - (lines * 2 - 1)) / 2;
+    for (int i = 0; i < lines; i++) {
+        const std::string& t = g_confirm.band[i];
+        at(firstRow + i * 2, (kCols - (int)t.size()) / 2 + 1);
+        printf("%s%s%s%s", kRedBg, kRedFg, t.c_str(), kReset);
+    }
+    for (size_t i = 0; i < g_confirm.sub.size(); i++) {
+        const std::string t = clip(g_confirm.sub[i], 76);
+        at(bandTop + bandRows + 3 + (int)i * 2, (kCols - (int)t.size()) / 2 + 1);
+        printf("%s%s%s", kMuted, t.c_str(), kReset);
+    }
+    drawKeyList(g_confirm.keys);
+    present();
+}
+
+// Progress screen: spaced-out heading, a bar and "34 of 77 Titles", centred.
+void drawProgressBody() {
+    const int barWidth = 50, barCol = (kCols - barWidth) / 2 + 1;
+    int filled = g_prog.total > 0 ? (int)((long)g_prog.done * barWidth / g_prog.total) : 0;
+    fill(21, barCol, filled, kChipBg);
+    fill(21, barCol + filled, barWidth - filled, kBandBg);
+    std::string count = std::to_string(g_prog.done) + " of " + std::to_string(g_prog.total) + " " + g_prog.unit;
+    blank(24, 1, kCols);
+    at(24, (kCols - (int)count.size()) / 2 + 1);
+    printf("%s%s%s", kText, count.c_str(), kReset);
+}
+
+void drawProgress() {
+    printf("%s\x1b[2J", kReset);
+    drawHeader();
+    drawHeaderStatus();
+    at(18, (kCols - (int)g_prog.heading.size()) / 2 + 1);
+    printf("%s%s%s", kAccent, g_prog.heading.c_str(), kReset);
+    drawProgressBody();
+    if (!g_prog.note.empty()) {
+        std::string n = clip(g_prog.note, 76);
+        at(28, (kCols - (int)n.size()) / 2 + 1);
+        printf("%s%s%s", kMuted, n.c_str(), kReset);
+    }
+    drawKeyList(g_prog.keys);
+    present();
 }
 
 }  // namespace
@@ -393,6 +527,13 @@ void init(const char* version) {
     startLogFile(g_version);
     g_lastSpinNs = nowNs();
     drawNormal();
+}
+
+void ready() {
+    if (!g_hold) return;
+    g_hold = false;
+    if (g_mode == Mode::Normal) drawNormal();
+    present();
 }
 
 void showAddress(const std::string& url, const std::string& note) {
@@ -411,19 +552,26 @@ void showError(const std::string& line1, const std::string& line2) {
 }
 
 void setStatus(const std::string& status, bool busy) {
+    if (busy) g_idleAt = 0;  // a new job: don't fall back to "Ready" in the middle of it
     if (status == g_status && busy == g_busy) return;
     g_status = status;
     g_busy = busy;
     if (g_mode == Mode::Rebooting) return;
     drawHeaderStatus();
-    consoleUpdate(NULL);
+    present();
 }
 
-void setIdle() { setStatus(g_mode == Mode::ConfirmReboot ? "Confirm reboot" : "Ready", false); }
+void setIdle() {
+    g_idleAt = 0;
+    setStatus(g_rest, g_restBusy);
+}
+
+void idleSoon() { g_idleAt = nowNs() + 1500000000ULL; }
 
 void tick() {
     if (g_mode == Mode::Rebooting) return;
     u64 now = nowNs();
+    if (g_idleAt && now >= g_idleAt) setIdle();
     if (now - g_lastSpinNs < 120000000ULL) return;  // ~8 frames per second
     g_lastSpinNs = now;
     g_spin = (g_spin + 1) % 4;
@@ -435,15 +583,19 @@ void setGamesLine(const std::string& line) {
     g_progDone = -1;
     if (g_mode != Mode::Normal) return;
     drawGames();
-    consoleUpdate(NULL);
+    present();
 }
 
 void progress(int done, int total) {
+    if (g_hold && total > 8) {  // a long scan: show the screen now, with its bar
+        g_hold = false;
+        if (g_mode == Mode::Normal) drawNormal();
+    }
     g_progDone = done;
     g_progTotal = total;
     if (g_mode == Mode::Normal) drawGames();
     tick();
-    consoleUpdate(NULL);
+    present();
 }
 
 static void push(LogLine line) {
@@ -452,7 +604,7 @@ static void push(LogLine line) {
     g_logCount++;
     if (g_mode != Mode::Normal) return;
     drawLog();
-    consoleUpdate(NULL);
+    present();
 }
 
 void logAction(LogKind kind, const std::string& action, const std::string& title, const std::string& item,
@@ -478,7 +630,7 @@ void setLastIcon(const std::string& item) {
     g_log.back().item = item;
     if (g_mode != Mode::Normal) return;
     drawLog();
-    consoleUpdate(NULL);
+    present();
 }
 
 unsigned logCount() { return g_logCount; }
@@ -488,23 +640,76 @@ void setNetwork(bool ok) {
     g_net = ok ? 1 : 0;
     if (g_mode != Mode::Normal) return;
     drawNetwork();
-    consoleUpdate(NULL);
+    present();
 }
 
 Mode mode() { return g_mode; }
 
-void showRebootConfirm() {
-    g_mode = Mode::ConfirmReboot;
-    g_status = "Confirm reboot";
-    g_busy = false;
+void showRebootConfirm(int changes) {
+    std::vector<std::string> sub;
+    if (changes > 0)
+        sub.push_back(std::to_string(changes) + (changes == 1 ? " Change" : " Changes") + " will be visible after a reboot.");
+    showConfirm("", {"R E B O O T ?"}, sub, {{"-", "Reboot"}, {"B", "Cancel"}});
+}
+
+void showMenu(const std::string& title, const std::string& intro, const std::vector<MenuRow>& rows, int sel,
+              const std::vector<std::string>& hint, bool hintIsMessage, const Keys& keys) {
+    g_mode = Mode::Menu;
+    g_title = title;
+    g_menu.intro = intro;
+    g_menu.rows = rows;
+    g_menu.sel = sel;
+    g_menu.hint = hint;
+    g_menu.hintIsMessage = hintIsMessage;
+    g_menu.keys = keys;
+    drawMenu();
+}
+
+void showConfirm(const std::string& title, const std::vector<std::string>& band, const std::vector<std::string>& sub,
+                 const Keys& keys) {
+    g_mode = Mode::Confirm;
+    g_title = title;
+    g_confirm.band = band;
+    g_confirm.sub = sub;
+    g_confirm.keys = keys;
     drawConfirm();
 }
 
 void showNormal() {
+    g_title.clear();
     g_mode = Mode::Normal;
+    g_rest = "Ready";
+    g_restBusy = false;
+    g_idleAt = 0;
     g_status = "Ready";
     g_busy = false;
     drawNormal();
+}
+
+void showProgress(const std::string& title, const std::string& status, const std::string& heading, const std::string& unit,
+                  const std::string& note, int done, int total, const Keys& keys) {
+    g_mode = Mode::Progress;
+    g_title = title;
+    g_rest = status;
+    g_restBusy = true;
+    g_idleAt = 0;
+    g_status = status;
+    g_busy = true;
+    g_prog.heading = heading;
+    g_prog.unit = unit;
+    g_prog.note = note;
+    g_prog.done = done;
+    g_prog.total = total;
+    g_prog.keys = keys;
+    drawProgress();
+}
+
+void updateProgress(int done, int total) {
+    if (g_mode != Mode::Progress || (done == g_prog.done && total == g_prog.total)) return;
+    g_prog.done = done;
+    g_prog.total = total;
+    drawProgressBody();
+    present();
 }
 
 void showRebooting() {
@@ -513,7 +718,7 @@ void showRebooting() {
     const char* msg = "Rebooting...";
     at(23, (kCols - 12) / 2 + 1);
     printf("%s%s%s", kMuted, msg, kReset);
-    consoleUpdate(NULL);
+    present();
 }
 
 std::string ascii(const std::string& s) {

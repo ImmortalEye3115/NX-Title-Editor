@@ -14,6 +14,7 @@
 #include <switch.h>
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,30 @@ using ScanProgress = std::function<void(int done, int total)>;
 // full=true:  re-read every title. Both save the cache afterwards.
 // `out` only contains readable titles, sorted by name.
 Result scanTitles(std::vector<TitleInfo>& out, bool full, ScanStats& stats, const ScanProgress& progress);
+
+// The same scan in small steps, so the app can keep answering buttons and the web
+// page in between: begin(), then step() until it returns true, then finish().
+// Dropping it before finish() cancels: nothing is saved and the old list is kept.
+class TitleScan {
+public:
+    TitleScan() = default;
+    TitleScan(const TitleScan&) = delete;
+    TitleScan& operator=(const TitleScan&) = delete;
+    ~TitleScan();
+    Result begin(bool full);
+    bool step(int count);  // reads up to `count` titles; true once all are read
+    int done() const { return (int)next_; }
+    int total() const { return (int)toRead_.size(); }
+    void finish(std::vector<TitleInfo>& out, ScanStats& stats);
+
+private:
+    bool full_ = false, cacheWasEmpty_ = false;
+    ScanStats stats_;
+    std::map<u64, TitleInfo> result_;
+    std::vector<u64> toRead_;
+    size_t next_ = 0;
+    NsApplicationControlData* ctrl_ = nullptr;
+};
 
 // Reads the title's built-in JPEG icon from its control data.
 bool readTitleIcon(u64 id, std::string& jpeg);

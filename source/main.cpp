@@ -15,11 +15,14 @@
 #include <switch.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "backups.hpp"
 #include "details.hpp"
 #include "fetch.hpp"
 #include "http.hpp"
@@ -50,6 +53,18 @@ bool g_rebootRequested = false;
 int g_activePort = 0;
 // Titles whose icons changed since the app started (each needs a reboot to show).
 std::set<u64> g_changed;
+// Something the console's Settings screens show changed (from the web page or the
+// console). Settings reads the backups folder and the customised Titles again only
+// when these are set, so it opens straight away otherwise; the main loop also redraws
+// an open Settings screen when the web page changes them.
+bool g_backupsDirty = true, g_customDirty = true, g_webChanged = false;
+void backupsChanged() { g_backupsDirty = g_webChanged = true; }
+void customChanged() { g_customDirty = g_webChanged = true; }
+// Rescan (Settings or the web page) runs a few Titles per pass of the main loop; see below.
+bool startRescan();
+void cancelRescan();  // the web page's Cancel (B on the console)
+struct RescanProgress { bool active; int done, total; };
+RescanProgress rescanProgress();
 // The last icon write, so a Home + Apps save of the same game logs as one "Both" row.
 struct { u64 id; bool small; unsigned logSeq; u64 ns; } g_lastWrite = {0, false, 0, 0};
 
@@ -74,7 +89,7 @@ std::string gamesSummary(const ScanStats& s, bool full) {
 }
 
 void scan(bool full) {
-    screen::setStatus("Scanning", true);
+    screen::setStatus("Scanning...", true);
     Result rc = scanTitles(g_titles, full, g_stats, [](int done, int total) { screen::progress(done, total); });
     if (R_FAILED(rc)) {
         char buf[64];
@@ -198,6 +213,7 @@ HttpResponse customIcon(const HttpRequest& req, u64 id) {
             screen::logAction(screen::LogKind::Ok, "wrote", titleLabel(id), small ? "Apps" : "Home", titleIdString(id));
         g_lastWrite = {id, small, screen::logCount(), now};
         g_changed.insert(id);
+        customChanged();
         return okWithChanges();
     }
 
@@ -209,6 +225,7 @@ HttpResponse customIcon(const HttpRequest& req, u64 id) {
             screen::logAction(screen::LogKind::Ok, "removed", titleLabel(id), home && all ? "Both" : home ? "Home" : "Apps",
                               titleIdString(id));
             g_changed.insert(id);
+            customChanged();
         }
         return okWithChanges();
     }
@@ -300,6 +317,7 @@ HttpResponse detailsRoute(const HttpRequest& req, u64 id) {
         if (!writeDetails(id, d)) return HttpResponse::jsonError(500, "Couldn't write " + detailsPath(id));
         screen::logAction(screen::LogKind::Ok, "wrote", titleLabel(id), "Info", titleIdString(id));
         g_changed.insert(id);
+        customChanged();
         return okWithChanges();
     }
 
@@ -309,11 +327,109 @@ HttpResponse detailsRoute(const HttpRequest& req, u64 id) {
         if (had) {
             screen::logAction(screen::LogKind::Ok, "removed", titleLabel(id), "Info", titleIdString(id));
             g_changed.insert(id);
+            customChanged();
         }
         return okWithChanges();
     }
 
     return HttpResponse::jsonError(405, "Method not allowed");
+}
+
+// ---- Backups ----
+std::string backupJson(const backups::Info& b) {
+    return "{\"id\":\"" + jsonEscape(b.id) + "\",\"date\":\"" + jsonEscape(b.date) + "\",\"titles\":" +
+           std::to_string(b.titles) + ",\"bytes\":" + std::to_string(b.bytes) + "}";
+}
+
+std::string nameOfTitle(u64 id) {
+    const TitleInfo* t = findTitle(id);
+    return t ? t->name : "";
+}
+
+// Makes a backup and logs it. Shared by the web page and the console's Settings.
+bool makeBackup(backups::Info& info, std::string& error) {
+    screen::setStatus("Backing up...", true);
+    bool ok = backups::create(nameOfTitle, loadSettings(), kVersion, info, error);
+    if (ok) backupsChanged();
+    if (ok)
+        screen::logMessage(screen::LogKind::Ok, "backup",
+                           std::to_string(info.titles) + (info.titles == 1 ? " Title saved" : " Titles saved"));
+    screen::setIdle();
+    return ok;
+}
+
+// /api/backups                    GET list, POST back up now, DELETE all
+// /api/backups/<id>               DELETE one
+// /api/backups/<id>/<file>        GET backup.json or an icon (for download and restore)
+HttpResponse backupsRoute(const HttpRequest& req) {
+    const std::string& m = req.method;
+    std::string rest = req.path.size() > 12 ? req.path.substr(13) : "";
+    if (rest.empty()) {
+        if (m == "GET") {
+            std::string j = "{\"backups\":[";
+            auto all = backups::list();
+            for (size_t i = 0; i < all.size(); i++) j += (i ? "," : "") + backupJson(all[i]);
+            return HttpResponse::json(j + "]}");
+        }
+        if (m == "POST") {
+            backups::Info info;
+            std::string error;
+            if (!makeBackup(info, error)) return HttpResponse::jsonError(error.find("No Titles") == 0 ? 400 : 500, error);
+            return HttpResponse::json("{\"ok\":true,\"backup\":" + backupJson(info) + "}");
+        }
+        if (m == "DELETE") {
+            screen::setStatus("Deleting backups...", true);
+            int n = backups::removeAll();
+            backupsChanged();
+            if (n) screen::logMessage(screen::LogKind::Info, "deleted", std::to_string(n) + (n == 1 ? " backup" : " backups"));
+            return HttpResponse::jsonOk();
+        }
+        return HttpResponse::jsonError(405, "Method not allowed");
+    }
+    // Saving a backup from a zip the web page restored: begin (backup.json), each icon, finish.
+    if (rest == "import") {
+        if (m != "POST") return HttpResponse::jsonError(405, "Method not allowed");
+        screen::setStatus("Saving backup...", true);
+        std::string id, error;
+        bool already = false;
+        if (!backups::importBegin(req.body, id, already, error)) return HttpResponse::jsonError(400, error);
+        return HttpResponse::json("{\"id\":\"" + jsonEscape(id) + "\",\"already\":" + (already ? "true" : "false") + "}");
+    }
+    size_t slash = rest.find('/');
+    std::string id = urlDecode(rest.substr(0, slash));
+    if (!backups::validId(id)) return HttpResponse::jsonError(400, "Bad backup name");
+    if (slash == std::string::npos) {
+        if (m != "DELETE") return HttpResponse::jsonError(405, "Method not allowed");
+        screen::setStatus("Deleting backup...", true);
+        if (!backups::remove(id)) return HttpResponse::jsonError(404, "No such backup");
+        backupsChanged();
+        screen::logMessage(screen::LogKind::Info, "deleted", "Backup " + id);
+        return HttpResponse::jsonOk();
+    }
+    std::string file = urlDecode(rest.substr(slash + 1)), data;
+    if (m == "POST") {
+        std::string error;
+        screen::setStatus("Saving backup...", true);
+        if (file == "finish") {
+            backups::Info info;
+            if (!backups::importFinish(id, info, error)) return HttpResponse::jsonError(400, error);
+            backupsChanged();
+            screen::logMessage(screen::LogKind::Ok, "backup",
+                               std::to_string(info.titles) + (info.titles == 1 ? " Title" : " Titles") + " saved from a zip");
+            return HttpResponse::json("{\"ok\":true,\"backup\":" + backupJson(info) + "}");
+        }
+        if (req.body.size() > kMaxIconBytes) return HttpResponse::jsonError(413, "Icon file is too large");
+        if (!backups::importFile(id, file, req.body, error)) return HttpResponse::jsonError(400, error);
+        return HttpResponse::jsonOk();
+    }
+    if (m != "GET") return HttpResponse::jsonError(405, "Method not allowed");
+    if (!backups::readBackupFile(id, file, data)) return HttpResponse::jsonError(404, "Not in this backup");
+    if (file == "backup.json") {
+        HttpResponse r = HttpResponse::json(data);
+        r.headers.push_back({"Cache-Control", "no-store"});
+        return r;
+    }
+    return jpegResponse(std::move(data), false);
 }
 
 bool validGameId(const std::string& s) {
@@ -325,8 +441,23 @@ HttpResponse routeApi(const HttpRequest& req) {
     const std::string& m = req.method;
 
     if (p == "/api/titles" && m == "GET") {
-        if (req.param("refresh") == "1") scan(true);
+        // A rescan runs in steps on the console's rescan screen; the page polls /api/rescan.
+        if (req.param("refresh") == "1") {
+            if (!startRescan()) return HttpResponse::jsonError(500, "Couldn't start the rescan");
+            return HttpResponse::json("{\"rescanning\":true}");
+        }
         return HttpResponse::json(titlesJson());
+    }
+
+    if (p == "/api/rescan" && m == "DELETE") {
+        cancelRescan();
+        return HttpResponse::jsonOk();
+    }
+
+    if (p == "/api/rescan" && m == "GET") {
+        RescanProgress r = rescanProgress();
+        return HttpResponse::json(std::string("{\"active\":") + (r.active ? "true" : "false") + ",\"done\":" +
+                                  std::to_string(r.done) + ",\"total\":" + std::to_string(r.total) + "}");
     }
 
     if (startsWith(p, "/api/icon/") && m == "GET") {
@@ -348,6 +479,8 @@ HttpResponse routeApi(const HttpRequest& req) {
         if (!parseTitleId(p.substr(13), id)) return HttpResponse::jsonError(400, "Bad title ID");
         return detailsRoute(req, id);
     }
+
+    if (p == "/api/backups" || startsWith(p, "/api/backups/")) return backupsRoute(req);
 
     if (p == "/api/settings") {
         if (m == "GET") return HttpResponse::json(settingsJson());
@@ -417,7 +550,7 @@ HttpResponse route(const HttpRequest& req) {
         std::string where = req.method + " " + req.path + " " + std::to_string(res.status);
         screen::logMessage(screen::LogKind::Error, "error", msg.empty() ? where : msg + " (" + where + ")");
     }
-    screen::setIdle();
+    screen::idleSoon();  // "Ready" once the page has been quiet for a moment
     return res;
 }
 
@@ -477,7 +610,7 @@ void showNetDown(NetWatch& nw) {
     nw.up = false;
     screen::setNetwork(false);
     screen::showAddress("", "");
-    screen::setStatus("Waiting for network", true);
+    screen::setStatus("Waiting for network...", true);
 }
 
 void checkNetwork(NetWatch& nw, HttpServer& server, bool& serving, std::string& note) {
@@ -538,6 +671,451 @@ void rebootConsole() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Console Settings (Y): Rescan, backups, web server port, Reset all Titles.
+// Everything that changes or deletes something is confirmed with − (never A),
+// so a stray A press can't do anything you didn't mean.
+// ---------------------------------------------------------------------------
+namespace ui {
+
+enum class View { Main, Settings, Restore, Delete, Confirm, Rescan };
+enum class Ask { None, Reboot, Restore, DeleteOne, DeleteAll, Reset1, Reset2 };
+
+struct {
+    View view = View::Main;
+    View under = View::Main;  // what a confirmation returns to
+    int sel = 0;              // Settings row
+    int listSel = 0;          // backup list row
+    std::string msg;          // mint message at the bottom of Settings, after an action
+    Ask ask = Ask::None;
+    std::string askId;        // the backup a Restore / Delete confirmation is about
+    std::vector<backups::Info> list;
+    int customised = 0;
+    bool exit = false;
+} st;
+
+// Set up in main(): the port change restarts the web server.
+HttpServer* server = nullptr;
+bool* serving = nullptr;
+std::string* note = nullptr;
+NetWatch* nw = nullptr;
+
+const char* const kDir = "/config/nx-title-editor/backups/";
+enum Item { Rescan, BackUp, Restore, Delete, Port, Reset, ItemCount };
+
+std::string plural(int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
+// The console font's bullet (CP437 code 7). libnx skips bytes above 127, so the
+// font's smaller middle dot (0xF9) can't be printed; code 7 is drawn as-is.
+std::string dot() { return "  \x07  "; }
+
+// Reads the backups folder / the customised Titles again, only if they changed.
+void refresh() {
+    if (g_backupsDirty) st.list = backups::list();
+    if (g_customDirty) st.customised = (int)backups::customisedIds().size();
+    g_backupsDirty = g_customDirty = false;
+}
+
+u64 totalBytes() {
+    u64 t = 0;
+    for (const auto& b : st.list) t += b.bytes;
+    return t;
+}
+
+std::vector<std::string> hintFor(int item) {
+    switch (item) {
+        case Rescan: return {"Scans all installed Titles, detecting any new installs."};
+        case BackUp: return {"Saves every custom icon, name, publisher and version", std::string("to ") + kDir};
+        case Restore: return {std::string("Restore a backup from ") + kDir + ".", "Your current setup will be overwritten."};
+        case Delete: return {std::string("Delete individual or all backups from ") + kDir};
+        case Port: return {"The port the web page is served on.", "The QR code and address will update immediately. Default: 8420"};
+        default: return {"Removes every custom icon, name, publisher and version."};
+    }
+}
+
+void drawSettings() {
+    st.view = View::Settings;
+    std::string n = st.list.empty() ? "No backups" : plural((int)st.list.size(), "backup", "backups");
+    std::vector<screen::MenuRow> rows = {
+        {"Library", "Rescan", plural(g_stats.total, "game", "games"), false},
+        {"Backups", "Back up now", st.list.empty() ? "No backups yet" : "Last: " + st.list[0].label, false},
+        {"", "Restore a backup", n, false},
+        {"", "Delete backups", st.list.empty() ? n : n + dot() + backups::sizeLabel(totalBytes()), true},
+        {"Connection", "Web server port", std::to_string(g_activePort), false},
+        {"Reset", "Reset all Titles", st.customised ? std::to_string(st.customised) + " customised" : "Nothing customised", true},
+    };
+    bool message = !st.msg.empty();
+    screen::showMenu("Settings", "", rows, st.sel, message ? std::vector<std::string>{st.msg} : hintFor(st.sel), message,
+                     {{"A", "Select"}, {"B", "Back"}});
+}
+
+void drawList(View v) {
+    st.view = v;
+    if (st.listSel >= (int)st.list.size()) st.listSel = std::max(0, (int)st.list.size() - 1);
+    std::vector<screen::MenuRow> rows;
+    for (const auto& b : st.list)
+        rows.push_back({"", b.label, plural(b.titles, "Title", "Titles") + dot() + backups::sizeLabel(b.bytes), false});
+    if (v == View::Restore)
+        screen::showMenu("Restore a backup", "Pick a backup. Its Titles are restored exactly as they were.", rows, st.listSel, {},
+                         false, {{"A", "Restore"}, {"B", "Back"}});
+    else
+        screen::showMenu("Delete backups", "Pick a backup to delete, or press Y to delete all of them.", rows, st.listSel, {},
+                         false, {{"A", "Delete"}, {"Y", "Delete all"}, {"B", "Back"}});
+}
+
+void ask(Ask a) {
+    st.under = st.view;
+    st.view = View::Confirm;
+    st.ask = a;
+    const screen::Keys cancel = {{"B", "Cancel"}};
+    auto keys = [&](const char* label) { screen::Keys k = {{"-", label}}; k.insert(k.end(), cancel.begin(), cancel.end()); return k; };
+    const backups::Info* b = st.listSel < (int)st.list.size() ? &st.list[st.listSel] : nullptr;
+    st.askId = b ? b->id : "";
+    switch (a) {
+        case Ask::Reboot: screen::showRebootConfirm((int)g_changed.size()); break;
+        case Ask::Restore:
+            screen::showConfirm("Restore a backup", {"R E S T O R E ?", b->label + dot() + plural(b->titles, "Title", "Titles")},
+                                {"Existing customisations on these Titles will be replaced."}, keys("Restore"));
+            break;
+        case Ask::DeleteOne:
+            screen::showConfirm("Delete backups",
+                                {"D E L E T E   B A C K U P ?", b->label + dot() + plural(b->titles, "Title", "Titles")},
+                                {"This backup will be permanently deleted."}, keys("Delete"));
+            break;
+        case Ask::DeleteAll:
+            screen::showConfirm("Delete backups",
+                                {"D E L E T E   A L L   B A C K U P S ?",
+                                 plural((int)st.list.size(), "backup", "backups") + dot() + backups::sizeLabel(totalBytes())},
+                                {std::string("Every backup in ") + kDir + " will be deleted."}, keys("Delete all"));
+            break;
+        case Ask::Reset1:
+            screen::showConfirm("Settings", {"R E S E T   A L L   T I T L E S ?", plural(st.customised, "Title", "Titles")},
+                                {"Removes every custom icon, name, publisher and version.",
+                                 "Make a backup if you wish to restore your current setup."},
+                                keys("Reset all"));
+            break;
+        case Ask::Reset2:
+            screen::showConfirm("Settings", {"A R E   Y O U   S U R E ?"},
+                                {"Every customisation on " + plural(st.customised, "Title", "Titles") +
+                                     " will be permanently deleted.",
+                                 "This can't be undone."},
+                                keys("Delete everything"));
+            break;
+        case Ask::None: break;
+    }
+}
+
+void back(View v) {
+    if (v == View::Main) {
+        st.view = View::Main;
+        screen::showNormal();
+    } else if (v == View::Settings) drawSettings();
+    else drawList(v);
+}
+
+void openSettings() {
+    refresh();
+    st.sel = 0;
+    st.msg.clear();
+    drawSettings();
+}
+
+// The Switch's own number keyboard. Returns the new port, or 0 if cancelled/unavailable.
+int askPort(bool& unavailable) {
+    unavailable = false;
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) {
+        unavailable = true;
+        return 0;
+    }
+    swkbdConfigMakePresetDefault(&kbd);
+    swkbdConfigSetType(&kbd, SwkbdType_NumPad);
+    swkbdConfigSetStringLenMax(&kbd, 5);
+    swkbdConfigSetHeaderText(&kbd, "Web server port");
+    swkbdConfigSetSubText(&kbd, "Default: 8420");
+    swkbdConfigSetGuideText(&kbd, "1024 - 65535");
+    std::string cur = std::to_string(g_activePort);
+    swkbdConfigSetInitialText(&kbd, cur.c_str());
+    char out[16] = {0};
+    Result rc = swkbdShow(&kbd, out, sizeof(out));
+    swkbdClose(&kbd);
+    if (R_FAILED(rc) || !out[0]) return 0;
+    for (const char* c = out; *c; c++)
+        if (*c < '0' || *c > '9') return -1;
+    return atoi(out);
+}
+
+void changePort(int port) {
+    Settings s = loadSettings();
+    s.port = port;
+    if (!saveSettings(s)) {
+        st.msg = "Couldn't save the port to the SD card.";
+        return;
+    }
+    server->stop();
+    std::string failure;
+    *serving = startServer(*server, *note, failure);
+    if (!*serving) {
+        screen::showError("Couldn't restart the web server.", failure);
+        st.msg = "The web server couldn't start. Check log.";
+        return;
+    }
+    nw->ip = currentIp();
+    if (nw->ip) screen::showAddress(urlFor(nw->ip, g_activePort), *note);
+    screen::logMessage(screen::LogKind::Info, "network", "Web server restarted on " + std::to_string(g_activePort));
+    st.msg = g_activePort == port ? "Port changed to " + std::to_string(port) + ". The QR code has been updated."
+                                  : "Port " + std::to_string(port) + " was busy, so " + std::to_string(g_activePort) + " is used.";
+}
+
+void choose() {
+    st.msg.clear();
+    switch (st.sel) {
+        case Rescan:
+            startRescan();
+            return;
+        case BackUp: {
+            backups::Info info;
+            std::string error;
+            if (makeBackup(info, error)) st.msg = "Saved " + plural(info.titles, "Title", "Titles") + " to a new backup.";
+            else {
+                st.msg = error == "No Titles have been customised" ? "Nothing to back up: no Titles have been customised."
+                                                                    : "The backup failed. Check log.";
+                if (st.msg.back() == '.' && error != "No Titles have been customised")
+                    screen::logMessage(screen::LogKind::Error, "error", "Backup failed: " + error);
+            }
+            refresh();
+            drawSettings();
+            return;
+        }
+        case Restore:
+        case Delete:
+            refresh();
+            if (st.list.empty()) {
+                st.msg = st.sel == Restore ? "No backups to restore." : "No backups to delete.";
+                drawSettings();
+                return;
+            }
+            st.listSel = 0;
+            drawList(st.sel == Restore ? View::Restore : View::Delete);
+            return;
+        case Port: {
+            bool unavailable;
+            int p = askPort(unavailable);
+            if (unavailable) st.msg = "The keyboard isn't available here. Change the port from the web page.";
+            else if (p < 0 || (p != 0 && (p < 1024 || p > 65535))) st.msg = "Use a port from 1024 to 65535.";
+            else if (p && p != g_activePort) changePort(p);
+            drawSettings();
+            return;
+        }
+        case Reset:
+            refresh();
+            if (!st.customised) {
+                st.msg = "Nothing to reset: no Titles have been customised.";
+                drawSettings();
+                return;
+            }
+            ask(Ask::Reset1);
+            return;
+    }
+}
+
+void confirmed() {
+    Ask a = st.ask;
+    st.ask = Ask::None;
+    if (a == Ask::Reboot) {
+        g_rebootRequested = true;
+        return;
+    }
+    if (a == Ask::Reset1) {
+        ask(Ask::Reset2);
+        return;
+    }
+    if (a == Ask::Reset2) {
+        screen::setStatus("Resetting...", true);
+        backups::Outcome r = backups::resetAll();
+        for (u64 id : r.ids) g_changed.insert(id);
+        g_customDirty = true;
+        screen::logMessage(screen::LogKind::Ok, "reset", plural(r.done, "Title", "Titles"));
+        screen::setIdle();
+        refresh();
+        st.msg = "Reset " + plural(r.done, "Title", "Titles") + ". Reboot to see the changes.";
+        drawSettings();
+        return;
+    }
+    // The backup asked about (the web page may have changed the list since).
+    auto it = std::find_if(st.list.begin(), st.list.end(), [](const backups::Info& i) { return i.id == st.askId; });
+    if (it == st.list.end()) {
+        st.msg = "That backup is no longer there.";
+        drawSettings();
+        return;
+    }
+    const backups::Info b = *it;
+    if (a == Ask::Restore) {
+        screen::setStatus("Restoring...", true);
+        backups::Outcome r;
+        std::string error;
+        bool ok = backups::restore(b.id, r, error);
+        for (u64 id : r.ids) g_changed.insert(id);
+        g_customDirty = true;
+        if (!ok) {
+            screen::logMessage(screen::LogKind::Error, "error", "Restore failed: " + error);
+            st.msg = "The restore failed. Check log.";
+        } else {
+            screen::logMessage(screen::LogKind::Ok, "restored", plural(r.done, "Title", "Titles"));
+            if (r.failed) screen::logMessage(screen::LogKind::Error, "error", r.firstError);
+            st.msg = "Restored " + plural(r.done, "Title", "Titles") +
+                     (r.failed ? ". " + std::to_string(r.failed) + " failed, check log." : ". Reboot to see them.");
+        }
+        screen::setIdle();
+        refresh();
+        st.sel = Restore;
+        drawSettings();
+        return;
+    }
+    if (a == Ask::DeleteOne) {
+        if (backups::remove(b.id)) screen::logMessage(screen::LogKind::Info, "deleted", "Backup " + b.label);
+        g_backupsDirty = true;
+        refresh();
+        if (st.list.empty()) {
+            st.sel = Delete;
+            st.msg = "Backup deleted.";
+            drawSettings();
+        } else drawList(View::Delete);
+        return;
+    }
+    if (a == Ask::DeleteAll) {
+        int n = backups::removeAll();
+        screen::logMessage(screen::LogKind::Info, "deleted", plural(n, "backup", "backups"));
+        g_backupsDirty = true;
+        refresh();
+        st.sel = Delete;
+        st.msg = "All backups deleted.";
+        drawSettings();
+    }
+}
+
+// ---- Rescan: a few Titles per pass of the main loop, on its own screen ----
+// The old list stays in use until it finishes, so B can cancel without losing anything,
+// + still exits and the web page keeps working. Started from Settings or the web page.
+struct {
+    std::unique_ptr<TitleScan> scan;
+    bool active = false;
+} rescan;
+
+void cancelRescan() {
+    rescan.scan.reset();
+    rescan.active = false;
+    screen::logMessage(screen::LogKind::Info, "rescan", "Cancelled");
+    back(View::Main);
+}
+
+void rescanStep() {
+    if (!rescan.active) return;
+    bool finished = rescan.scan->step(2);
+    screen::updateProgress(rescan.scan->done(), rescan.scan->total());
+    if (!finished) return;
+    ScanStats stats;
+    rescan.scan->finish(g_titles, stats);
+    g_stats = stats;
+    rescan.scan.reset();
+    rescan.active = false;
+    g_customDirty = true;
+    screen::setGamesLine(gamesSummary(g_stats, true));
+    screen::logMessage(screen::LogKind::Info, "rescan", std::to_string(g_stats.total) + " games scanned");
+    back(View::Main);
+}
+
+// The web page changed backups or customisations: redraw an open Settings screen.
+void onWebChange() {
+    if (st.view != View::Settings && st.view != View::Restore && st.view != View::Delete) return;
+    refresh();
+    if (st.view == View::Settings) {
+        drawSettings();
+        return;
+    }
+    if (st.list.empty()) {
+        st.sel = st.view == View::Restore ? Restore : Delete;
+        st.msg = st.view == View::Restore ? "No backups to restore." : "No backups to delete.";
+        drawSettings();
+        return;
+    }
+    drawList(st.view);
+}
+
+void handle(u64 down) {
+    bool up = down & HidNpadButton_AnyUp, dn = down & HidNpadButton_AnyDown;
+    switch (st.view) {
+        case View::Main:
+            if (down & HidNpadButton_Plus) st.exit = true;
+            else if (down & HidNpadButton_Y) openSettings();
+            else if (down & HidNpadButton_Minus) { st.under = View::Main; ask(Ask::Reboot); }
+            break;
+        case View::Settings:
+            if (up || dn) {
+                st.sel = (st.sel + (up ? ItemCount - 1 : 1)) % ItemCount;
+                st.msg.clear();
+                drawSettings();
+            } else if (down & HidNpadButton_A) choose();
+            else if (down & HidNpadButton_B) back(View::Main);
+            break;
+        case View::Restore:
+        case View::Delete: {
+            int n = (int)st.list.size();
+            if ((up || dn) && n) {
+                st.listSel = (st.listSel + (up ? n - 1 : 1)) % n;
+                drawList(st.view);
+            } else if ((down & HidNpadButton_A) && n) ask(st.view == View::Restore ? Ask::Restore : Ask::DeleteOne);
+            else if ((down & HidNpadButton_Y) && st.view == View::Delete && n) ask(Ask::DeleteAll);
+            else if (down & HidNpadButton_B) {
+                st.sel = st.view == View::Restore ? Restore : Delete;
+                drawSettings();
+            }
+            break;
+        }
+        case View::Rescan:
+            if (down & HidNpadButton_Plus) st.exit = true;
+            else if (down & HidNpadButton_B) cancelRescan();
+            break;
+        case View::Confirm:
+            if (down & HidNpadButton_Minus) confirmed();
+            else if (down & HidNpadButton_B) {
+                st.ask = Ask::None;
+                back(st.under);
+            }
+            break;
+    }
+}
+
+}  // namespace ui
+
+bool startRescan() {
+    if (ui::rescan.active) return true;
+    auto scan = std::make_unique<TitleScan>();
+    Result rc = scan->begin(true);
+    if (R_FAILED(rc)) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "Couldn't list games (0x%x)", rc);
+        screen::logMessage(screen::LogKind::Error, "error", buf);
+        return false;
+    }
+    ui::rescan.scan = std::move(scan);
+    ui::rescan.active = true;
+    ui::st.ask = ui::Ask::None;
+    ui::st.view = ui::View::Rescan;
+    screen::showProgress("Rescan", "Rescanning...", "R E S C A N N I N G", "Titles",
+                         "Your current list is kept until this finishes.", 0, ui::rescan.scan->total(),
+                         {{"B", "Cancel"}, {"+", "Exit"}});
+    return true;
+}
+
+void cancelRescan() {
+    if (ui::rescan.active) ui::cancelRescan();
+}
+
+RescanProgress rescanProgress() {
+    if (!ui::rescan.active) return {false, 0, 0};
+    return {true, ui::rescan.scan->done(), ui::rescan.scan->total()};
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -567,6 +1145,8 @@ int main(int argc, char** argv) {
     }
 
     scan(false);
+    if (int n = backups::clearUnfinishedImports())
+        screen::logMessage(screen::LogKind::Info, "backup", "Removed " + std::to_string(n) + " unfinished upload(s)");
 
     HttpServer server(route);
     std::string note, failure;
@@ -584,27 +1164,39 @@ int main(int argc, char** argv) {
         screen::showAddress(urlFor(nw.ip, g_activePort), note);
     }
     if (nw.up || !serving) screen::setIdle();
+    screen::ready();
+    // Read backups and customised Titles once now, so Settings opens straight away. Done
+    // after the QR code is up, so the start screen appears complete straight away.
+    ui::refresh();
+
+    ui::server = &server;
+    ui::serving = &serving;
+    ui::note = &note;
+    ui::nw = &nw;
 
     while (appletMainLoop()) {
         padUpdate(&pad);
         u64 down = padGetButtonsDown(&pad);
-        if (screen::mode() == screen::Mode::ConfirmReboot) {
-            // Only - (reboot) and B (cancel) do anything on the confirmation screen.
-            if (down & HidNpadButton_Minus) g_rebootRequested = true;
-            else if (down & HidNpadButton_B) screen::showNormal();
-        } else {
-            if (down & HidNpadButton_Plus) break;
-            if (down & HidNpadButton_A) scan(true);
-            if (down & HidNpadButton_Minus) screen::showRebootConfirm();
-        }
+        if (down) ui::handle(down);
+        if (ui::st.exit) break;
 
-        if (serving) server.poll(16);
+        if (serving) server.poll(ui::rescan.active ? 1 : 16);
+        ui::rescanStep();
+        // At most every 0.7 s: a web restore or Auto-fill changes things many times a second.
+        static u64 lastWebRedraw = 0;
+        u64 nowNs = armTicksToNs(armGetSystemTick());
+        if (g_webChanged && nowNs - lastWebRedraw > 700000000ULL) {
+            g_webChanged = false;
+            lastWebRedraw = nowNs;
+            ui::onWebChange();
+        }
         checkNetwork(nw, server, serving, note);
         if (g_rebootRequested) {
             g_rebootRequested = false;
             server.stop();
             rebootConsole();
             serving = server.start(g_activePort, failure);  // only reached if the reboot failed
+            ui::st.view = ui::View::Main;
         }
         screen::tick();
         consoleUpdate(NULL);
